@@ -22,6 +22,7 @@ use niri_config::{
     WorkspaceReference, Xkb,
 };
 use smithay::backend::allocator::Fourcc;
+use smithay::backend::drm::DrmNode;
 use smithay::backend::input::{InputTime, Keycode};
 use smithay::backend::renderer::damage::OutputDamageTracker;
 use smithay::backend::renderer::element::memory::MemoryRenderBufferRenderElement;
@@ -465,6 +466,8 @@ pub struct Niri {
     pub pick_color: Option<async_channel::Sender<Option<niri_ipc::PickedColor>>>,
 
     pub debug_draw_opaque_regions: bool,
+    /// niri-rtx: set by the TTY backend while rendering an output on a non-primary GPU.
+    pub hybrid_secondary_gpu: Cell<bool>,
     pub debug_draw_damage: bool,
 
     #[cfg(feature = "dbus")]
@@ -3044,6 +3047,7 @@ impl Niri {
             pick_color: None,
 
             debug_draw_opaque_regions: false,
+            hybrid_secondary_gpu: Cell::new(false),
             debug_draw_damage: false,
 
             #[cfg(feature = "dbus")]
@@ -4739,6 +4743,64 @@ impl Niri {
         elements
     }
 
+    /// niri-rtx: hybrid-GPU compositing.
+    ///
+    /// Whether `output`, driven by the GPU `device_node` (not the primary one), should be
+    /// composited on that GPU: true when a window visible on it has buffers from that GPU, i.e.
+    /// its client renders there. Otherwise returns why not, for logging.
+    ///
+    /// UI that niri only draws on the primary GPU forces primary compositing while shown.
+    pub fn hybrid_render_on_output_gpu(
+        &self,
+        output: &Output,
+        device_node: DrmNode,
+    ) -> Result<(), &'static str> {
+        if self.screenshot_ui.is_open() {
+            return Err("screenshot UI open");
+        }
+        if self.hotkey_overlay.is_open() {
+            return Err("hotkey overlay open");
+        }
+        if self.window_mru_ui.is_open() {
+            return Err("window switcher open");
+        }
+        if self.exit_confirm_dialog.is_open() {
+            return Err("exit dialog open");
+        }
+        if self.config_error_notification.are_animations_ongoing() {
+            return Err("config error notification shown");
+        }
+        let state = self.output_state.get(output).ok_or("no output state")?;
+        if state.screen_transition.is_some() {
+            return Err("screen transition");
+        }
+
+        for mapped in self.layout.windows_for_output(output) {
+            let mut visible = false;
+            let mut on_device = false;
+            mapped.window.with_surfaces(|surface, states| {
+                if surface_primary_scanout_output(surface, states).as_ref() == Some(output) {
+                    visible = true;
+                }
+            });
+            if !visible {
+                continue;
+            }
+            for node in
+                crate::backend::tty::hybrid_surface_tree_nodes(mapped.toplevel().wl_surface())
+            {
+                if node == Some(device_node) {
+                    on_device = true;
+                }
+            }
+            if on_device {
+                return Ok(());
+            }
+        }
+
+        Err("no visible window rendering on this output's GPU")
+    }
+
     pub fn render<R: NiriRenderer>(
         &self,
         mut ctx: RenderCtx<R>,
@@ -5074,6 +5136,22 @@ impl Niri {
 
         let state = self.output_state.get(output).unwrap();
         let xray = &state.xray;
+
+        // niri-rtx: xray elements are imported through the plain GlesRenderer, which on a
+        // non-primary GPU can't read the (primary-GPU) background layer buffers. Leave xray empty
+        // there rather than failing an import for every surface on every frame.
+        if self.hybrid_secondary_gpu.get() {
+            xray.background[ctx.target as usize]
+                .borrow_mut()
+                .elements()
+                .clear();
+            xray.backdrop[ctx.target as usize]
+                .borrow_mut()
+                .elements()
+                .clear();
+            return;
+        }
+
         let layer_map = layer_map_for_output(output);
 
         // FIXME: it would be cool to call this code on-demand. It's even relatively simple to do:

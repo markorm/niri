@@ -27,6 +27,8 @@ pub struct Debug {
     pub skip_cursor_only_updates_during_vrr: bool,
     pub disable_10bit_output: bool,
     pub nested_show_host_cursor: bool,
+    // niri-rtx: opt-in hybrid-GPU direct scanout experiment.
+    pub hybrid_gpu_direct_scanout: bool,
 }
 
 #[derive(knuffel::Decode, Debug, Default, PartialEq)]
@@ -77,6 +79,9 @@ pub struct DebugPart {
     pub disable_10bit_output: Option<Flag>,
     #[knuffel(child)]
     pub nested_show_host_cursor: Option<Flag>,
+    // niri-rtx: opt-in hybrid-GPU direct scanout experiment.
+    #[knuffel(child)]
+    pub hybrid_gpu_direct_scanout: Option<Flag>,
 }
 
 impl MergeWith<DebugPart> for Debug {
@@ -103,6 +108,7 @@ impl MergeWith<DebugPart> for Debug {
             skip_cursor_only_updates_during_vrr,
             disable_10bit_output,
             nested_show_host_cursor,
+            hybrid_gpu_direct_scanout,
         );
 
         merge_clone_opt!((self, part), preview_render, render_drm_device);
