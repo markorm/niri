@@ -22,6 +22,7 @@ use niri_config::{
     WorkspaceReference, Xkb,
 };
 use smithay::backend::allocator::Fourcc;
+use smithay::backend::drm::DrmNode;
 use smithay::backend::input::{InputTime, Keycode};
 use smithay::backend::renderer::damage::OutputDamageTracker;
 use smithay::backend::renderer::element::memory::MemoryRenderBufferRenderElement;
@@ -4739,20 +4740,18 @@ impl Niri {
         elements
     }
 
-    /// niri-rtx: hybrid-GPU direct scanout.
+    /// niri-rtx: hybrid-GPU compositing.
     ///
-    /// Returns the toplevel surface of the fullscreen window on `output`, and where to draw it
-    /// (output-local, physical), when the output shows nothing but that window's own surfaces and
-    /// the pointer. Only then may the TTY backend render this output on the GPU that drives it
-    /// instead of the primary GPU: everything niri draws itself (borders, overview, UI, shaders)
-    /// only exists on the primary GPU. Otherwise returns why not, for logging.
-    pub fn hybrid_fullscreen_surface(
+    /// Whether `output`, driven by the GPU `device_node` (not the primary one), should be
+    /// composited on that GPU: true when a window visible on it has buffers from that GPU, i.e.
+    /// its client renders there. Otherwise returns why not, for logging.
+    ///
+    /// UI that niri only draws on the primary GPU forces primary compositing while shown.
+    pub fn hybrid_render_on_output_gpu(
         &self,
         output: &Output,
-    ) -> Result<(WlSurface, Point<i32, Physical>), &'static str> {
-        if self.is_locked() {
-            return Err("session locked");
-        }
+        device_node: DrmNode,
+    ) -> Result<(), &'static str> {
         if self.screenshot_ui.is_open() {
             return Err("screenshot UI open");
         }
@@ -4768,89 +4767,35 @@ impl Niri {
         if self.config_error_notification.are_animations_ongoing() {
             return Err("config error notification shown");
         }
-        if self.debug_draw_damage || self.debug_draw_opaque_regions {
-            return Err("debug drawing on");
-        }
-        if self.dnd_icon.is_some() {
-            return Err("drag and drop in progress");
-        }
         let state = self.output_state.get(output).ok_or("no output state")?;
         if state.screen_transition.is_some() {
             return Err("screen transition");
         }
-        if self.layout.are_animations_ongoing(Some(output)) {
-            return Err("animations ongoing");
-        }
-        let mon = self.layout.monitor_for_output(output).ok_or("no monitor")?;
-        let mapped = mon
-            .fullscreen_window_above_top_layer()
-            .ok_or("no stationary fullscreen window")?;
-        if !mon.active_workspace_ref().floating().is_empty() {
-            return Err("floating windows on workspace");
-        }
-        if mapped.rules().opacity.is_some_and(|o| o < 1.) {
-            return Err("window opacity rule");
-        }
-        {
-            let layer_map = layer_map_for_output(output);
-            if layer_map.layers_on(Layer::Overlay).next().is_some() {
-                return Err("overlay layer surfaces");
+
+        for mapped in self.layout.windows_for_output(output) {
+            let mut visible = false;
+            let mut on_device = false;
+            mapped.window.with_surfaces(|surface, states| {
+                if surface_primary_scanout_output(surface, states).as_ref() == Some(output) {
+                    visible = true;
+                }
+            });
+            if !visible {
+                continue;
+            }
+            for node in
+                crate::backend::tty::hybrid_surface_tree_nodes(mapped.toplevel().wl_surface())
+            {
+                if node == Some(device_node) {
+                    on_device = true;
+                }
+            }
+            if on_device {
+                return Ok(());
             }
         }
-        let surface = mapped.toplevel().wl_surface().clone();
-        if PopupManager::popups_for_surface(&surface).next().is_some() {
-            return Err("window has popups");
-        }
-        let geo = mapped.window.geometry();
-        if geo.size.to_f64() != output_size(output) {
-            return Err("window not output-sized");
-        }
-        let scale = Scale::from(output.current_scale().fractional_scale());
-        let loc = Point::<i32, Logical>::from((-geo.loc.x, -geo.loc.y))
-            .to_f64()
-            .to_physical_precise_round(scale);
-        Ok((surface, loc))
-    }
 
-    /// niri-rtx: hybrid-GPU direct scanout. Renders only the pointer and the given fullscreen
-    /// surface tree (see `hybrid_fullscreen_surface()`), over a black backdrop. Uses only
-    /// renderer-agnostic elements, so `renderer` may run on any GPU.
-    pub fn render_hybrid_fullscreen<R: NiriRenderer>(
-        &self,
-        renderer: &mut R,
-        output: &Output,
-        surface: &WlSurface,
-        location: Point<i32, Physical>,
-    ) -> Vec<OutputRenderElements<R>> {
-        let mut elements = Vec::new();
-        let output_scale = Scale::from(output.current_scale().fractional_scale());
-
-        if self.pointer_visibility.is_visible() {
-            self.render_pointer(renderer, output, &mut |elem| elements.push(elem.into()));
-        }
-
-        push_elements_from_surface_tree(
-            renderer,
-            surface,
-            location,
-            output_scale,
-            1.,
-            Kind::ScanoutCandidate,
-            &mut |elem| elements.push(elem.into()),
-        );
-
-        let state = self.output_state.get(output).unwrap();
-        elements.push(
-            SolidColorRenderElement::from_buffer(
-                &state.backdrop_buffer,
-                (0., 0.),
-                1.,
-                Kind::Unspecified,
-            )
-            .into(),
-        );
-
-        elements
+        Err("no visible window rendering on this output's GPU")
     }
 
     pub fn render<R: NiriRenderer>(
