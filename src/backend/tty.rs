@@ -30,6 +30,7 @@ use smithay::backend::egl::context::ContextPriority;
 use smithay::backend::egl::{EGLDevice, EGLDisplay};
 use smithay::backend::input::InputTime;
 use smithay::backend::libinput::{LibinputInputBackend, LibinputSessionInterface};
+use smithay::backend::renderer::element::RenderElementPresentationState;
 use smithay::backend::renderer::gles::GlesRenderer;
 use smithay::backend::renderer::multigpu::gbm::GbmGlesBackend;
 use smithay::backend::renderer::multigpu::{GpuManager, MultiFrame, MultiRenderer};
@@ -386,6 +387,8 @@ struct Surface {
     hybrid_active: bool,
     // niri-rtx: last reason the output wasn't composited on its own GPU, to log only changes.
     hybrid_last_reason: &'static str,
+    // niri-rtx: last logged plane usage summary, to log only changes.
+    hybrid_last_planes: String,
     gamma_props: Option<GammaProps>,
     /// Gamma change to apply upon session resume.
     pending_gamma_change: Option<Option<Vec<u16>>>,
@@ -1651,6 +1654,7 @@ impl Tty {
             hybrid_feedback,
             hybrid_active: false,
             hybrid_last_reason: "",
+            hybrid_last_planes: String::new(),
             gamma_props,
             pending_gamma_change: None,
             vblank_frame: None,
@@ -2098,7 +2102,7 @@ impl Tty {
                         .debug
                         .wait_for_frame_completion_before_queueing;
                 if needs_sync {
-                    if let PrimaryPlaneElement::Swapchain(element) = res.primary_element {
+                    if let PrimaryPlaneElement::Swapchain(element) = &res.primary_element {
                         let _span = tracy_client::span!("wait for completion");
                         if let Err(err) = element.sync.wait() {
                             warn!("error waiting for frame completion: {err:?}");
@@ -2107,6 +2111,36 @@ impl Tty {
                 }
 
                 niri.update_primary_scanout_output(output, &res.states);
+
+                // niri-rtx: log which planes were used (on change), to see whether a client buffer
+                // got scanned out directly (primary or overlay plane) instead of composited.
+                if surface.hybrid_feedback.is_some() {
+                    let zero_copy = res
+                        .states
+                        .states
+                        .values()
+                        .filter(|s| {
+                            matches!(
+                                s.presentation_state,
+                                RenderElementPresentationState::ZeroCopy
+                            )
+                        })
+                        .count();
+                    let primary = match &res.primary_element {
+                        PrimaryPlaneElement::Swapchain(_) => "composited",
+                        PrimaryPlaneElement::Element(_) => "client buffer",
+                    };
+                    let summary = format!(
+                        "primary plane: {primary}, overlay planes: {}, zero-copy elements: {zero_copy}, \
+                         composited on {}",
+                        res.overlay_elements.len(),
+                        if surface.hybrid_active { "own GPU" } else { "primary GPU" },
+                    );
+                    if summary != surface.hybrid_last_planes {
+                        debug!("hybrid: {}: {summary}", surface.name.connector);
+                        surface.hybrid_last_planes = summary;
+                    }
+                }
                 // niri-rtx: hybrid feedback replaces upstream's on non-primary-GPU outputs.
                 let feedback = surface
                     .hybrid_feedback
