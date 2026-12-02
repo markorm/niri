@@ -466,6 +466,8 @@ pub struct Niri {
     pub pick_color: Option<async_channel::Sender<Option<niri_ipc::PickedColor>>>,
 
     pub debug_draw_opaque_regions: bool,
+    /// niri-rtx: set by the TTY backend while rendering an output on a non-primary GPU.
+    pub hybrid_secondary_gpu: Cell<bool>,
     pub debug_draw_damage: bool,
 
     #[cfg(feature = "dbus")]
@@ -3045,6 +3047,7 @@ impl Niri {
             pick_color: None,
 
             debug_draw_opaque_regions: false,
+            hybrid_secondary_gpu: Cell::new(false),
             debug_draw_damage: false,
 
             #[cfg(feature = "dbus")]
@@ -5133,6 +5136,22 @@ impl Niri {
 
         let state = self.output_state.get(output).unwrap();
         let xray = &state.xray;
+
+        // niri-rtx: xray elements are imported through the plain GlesRenderer, which on a
+        // non-primary GPU can't read the (primary-GPU) background layer buffers. Leave xray empty
+        // there rather than failing an import for every surface on every frame.
+        if self.hybrid_secondary_gpu.get() {
+            xray.background[ctx.target as usize]
+                .borrow_mut()
+                .elements()
+                .clear();
+            xray.backdrop[ctx.target as usize]
+                .borrow_mut()
+                .elements()
+                .clear();
+            return;
+        }
+
         let layer_map = layer_map_for_output(output);
 
         // FIXME: it would be cool to call this code on-demand. It's even relatively simple to do:

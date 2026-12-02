@@ -2038,6 +2038,7 @@ impl Tty {
         };
 
         // Render the elements.
+        niri.hybrid_secondary_gpu.set(on_output_gpu);
         let mut elements = {
             let ctx = RenderCtx {
                 renderer: &mut renderer,
@@ -2046,6 +2047,7 @@ impl Tty {
             };
             niri.render_to_vec(ctx, output, true)
         };
+        niri.hybrid_secondary_gpu.set(false);
 
         // Visualize the damage, if enabled.
         if niri.debug_draw_damage {
