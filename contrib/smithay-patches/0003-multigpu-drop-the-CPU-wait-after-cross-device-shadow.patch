@@ -1,0 +1,39 @@
+From cd83271f868ce606a43a45980edaeafe2ae4b8de Mon Sep 17 00:00:00 2001
+From: Mark Ormandy <mark@orm.nz>
+Date: Thu, 3 Dec 2026 20:06:51 +0700
+Subject: [PATCH 3/3] multigpu: drop the CPU wait after cross-device shadow
+ copies
+
+The scrambling it was meant to fix was a pitch problem (fixed by padding);
+the wait only stalled the compositor.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ src/backend/renderer/multigpu/mod.rs | 11 -----------
+ 1 file changed, 11 deletions(-)
+
+diff --git a/src/backend/renderer/multigpu/mod.rs b/src/backend/renderer/multigpu/mod.rs
+index 1fdce1c8..5cafbba2 100644
+--- a/src/backend/renderer/multigpu/mod.rs
++++ b/src/backend/renderer/multigpu/mod.rs
+@@ -2599,17 +2599,6 @@ where
+         .map_err(Error::Render)?;
+     *existing_sync_point = Some(frame.finish().map_err(Error::Render)?);
+ 
+-    // The shadow buffer is read by another device right after this. Implicit dma-buf sync between
+-    // different drivers (e.g. i915 -> nvidia) is not reliable, so make sure the copy is complete
+-    // before the target samples it; otherwise it can show partially written (scrambled) content.
+-    if target.is_some() {
+-        if let Some(sync) = existing_sync_point.take() {
+-            if let Err(err) = sync.wait() {
+-                debug!(?err, "failed to wait for cross-device shadow copy");
+-            }
+-        }
+-    }
+-
+     // shadow buffer contains our copy and is readable by target and the original buffer was never migrated
+     Ok(())
+ }
+-- 
+2.56.1
+

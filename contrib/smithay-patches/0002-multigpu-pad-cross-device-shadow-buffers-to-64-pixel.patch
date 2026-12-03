@@ -1,0 +1,42 @@
+From 97bb0c977713cfbf62234457b18a094e283343f5 Mon Sep 17 00:00:00 2001
+From: Mark Ormandy <mark@orm.nz>
+Date: Thu, 3 Dec 2026 20:01:22 +0700
+Subject: [PATCH 2/3] multigpu: pad cross-device shadow buffers to 64 pixels
+
+The allocating device only aligns the linear pitch to its own needs (64 bytes
+on Intel); NVIDIA sampled such buffers sheared. Pad the width so the pitch is
+256-byte aligned for 4-byte formats; only the unpadded area is used.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ src/backend/renderer/multigpu/mod.rs | 11 ++++++++++-
+ 1 file changed, 10 insertions(+), 1 deletion(-)
+
+diff --git a/src/backend/renderer/multigpu/mod.rs b/src/backend/renderer/multigpu/mod.rs
+index a9f50b90..1fdce1c8 100644
+--- a/src/backend/renderer/multigpu/mod.rs
++++ b/src/backend/renderer/multigpu/mod.rs
+@@ -2525,10 +2525,19 @@ where
+             return Err(Error::ImportFailed);
+         }
+ 
++        // When another device reads the shadow buffer, pad its width to 64 pixels. Allocators only
++        // align the row pitch to what the *allocating* device needs (64 bytes on Intel), while
++        // e.g. NVIDIA expects 256-byte aligned rows for linear imports and otherwise samples a
++        // sheared (scrambled) image. We only ever draw into and sample from the unpadded area.
++        let shadow_width = if target.is_some() {
++            src_texture.width().next_multiple_of(64)
++        } else {
++            src_texture.width()
++        };
+         let shadow_buffer = src
+             .allocator()
+             .create_buffer(
+-                src_texture.width(),
++                shadow_width,
+                 src_texture.height(),
+                 transfer_format,
+                 &modifiers,
+-- 
+2.56.1
+

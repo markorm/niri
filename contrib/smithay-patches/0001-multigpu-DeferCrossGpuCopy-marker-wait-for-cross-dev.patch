@@ -1,0 +1,176 @@
+From d65042ee250e48393709888faaed6921370008a8 Mon Sep 17 00:00:00 2001
+From: Mark Ormandy <mark@orm.nz>
+Date: Thu, 3 Dec 2026 19:46:08 +0700
+Subject: [PATCH 1/3] multigpu: DeferCrossGpuCopy marker; wait for cross-device
+ shadow copies
+
+- DeferCrossGpuCopy: a surface marker that lets the compositor skip the copy of
+  a buffer to the render GPU when it expects to scan it out directly.
+- After a dma shadow copy that another device will read, wait for the copy
+  to finish: implicit sync between different drivers (i915 -> nvidia) is not
+  reliable and the target showed partially written content.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ src/backend/renderer/multigpu/gbm.rs |  1 +
+ src/backend/renderer/multigpu/mod.rs | 49 ++++++++++++++++++++++++++++
+ 2 files changed, 50 insertions(+)
+
+diff --git a/src/backend/renderer/multigpu/gbm.rs b/src/backend/renderer/multigpu/gbm.rs
+index 2d99897d..0927f9e0 100644
+--- a/src/backend/renderer/multigpu/gbm.rs
++++ b/src/backend/renderer/multigpu/gbm.rs
+@@ -326,6 +326,7 @@ where
+                 &dmabuf,
+                 texture,
+                 Some(damage),
++                false,
+             );
+             if res.is_ok() {
+                 if let Some(surface) = surface {
+diff --git a/src/backend/renderer/multigpu/mod.rs b/src/backend/renderer/multigpu/mod.rs
+index 8395437e..a9f50b90 100644
+--- a/src/backend/renderer/multigpu/mod.rs
++++ b/src/backend/renderer/multigpu/mod.rs
+@@ -1739,9 +1739,23 @@ where
+ /// [`Texture`]s produced by a [`MultiRenderer`].
+ #[derive(Debug, Clone)]
+ pub struct MultiTexture(Arc<Mutex<MultiTextureInternal>>);
++
++/// Surface marker: skip copying this surface's buffers to the render GPU on import.
++///
++/// Insert into a surface's `data_map` and set to `true` when the compositor expects the surface's
++/// current buffer to be scanned out directly (e.g. it was on a plane last frame), so the costly
++/// cross-GPU copy is not needed. If the element ends up being composited anyway, the render GPU
++/// draws its last copy (or nothing), and the compositor is expected to clear the flag so that the
++/// next import copies the full buffer.
++#[derive(Debug, Default)]
++pub struct DeferCrossGpuCopy(pub std::sync::atomic::AtomicBool);
++
+ #[derive(Debug)]
+ struct MultiTextureInternal {
+     textures: HashMap<ErasedContextId, GpuSingleTexture>,
++    /// A cross-GPU copy was skipped (see [`DeferCrossGpuCopy`]), so the copy on the render
++    /// device is stale and the next copy must not be limited to the buffer damage.
++    needs_full_copy: bool,
+     size: Size<i32, BufferCoords>,
+     format: Option<Fourcc>,
+     #[allow(dead_code)]
+@@ -1793,6 +1807,7 @@ impl MultiTexture {
+             .unwrap_or_else(|| {
+                 Arc::new(Mutex::new(MultiTextureInternal {
+                     textures: HashMap::new(),
++                    needs_full_copy: false,
+                     size,
+                     format: None,
+                     buffer_format,
+@@ -1813,6 +1828,7 @@ impl MultiTexture {
+     fn new(size: Size<i32, BufferCoords>, buffer_format: Format) -> MultiTexture {
+         MultiTexture(Arc::new(Mutex::new(MultiTextureInternal {
+             textures: HashMap::new(),
++            needs_full_copy: false,
+             size,
+             format: None,
+             buffer_format,
+@@ -2269,6 +2285,9 @@ where
+         let dmabuf = get_dmabuf(buffer).expect("import_dma_buffer without checking buffer type?");
+         let texture = MultiTexture::from_surface(surface, dmabuf.size(), dmabuf.format());
+         let texture_ref = texture.0.clone();
++        let defer_copy = surface
++            .and_then(|surface| surface.data_map.get::<DeferCrossGpuCopy>())
++            .is_some_and(|defer| defer.0.load(std::sync::atomic::Ordering::Relaxed));
+         let res = import_dmabuf_internal(
+             self.render,
+             self.target.as_mut().map(|target| &mut *target.device),
+@@ -2276,6 +2295,7 @@ where
+             dmabuf,
+             texture,
+             Some(damage),
++            defer_copy,
+         );
+         if res.is_ok() {
+             if let Some(surface) = surface {
+@@ -2324,6 +2344,7 @@ where
+             dmabuf,
+             texture,
+             damage,
++            false,
+         )
+     }
+ }
+@@ -2569,6 +2590,17 @@ where
+         .map_err(Error::Render)?;
+     *existing_sync_point = Some(frame.finish().map_err(Error::Render)?);
+ 
++    // The shadow buffer is read by another device right after this. Implicit dma-buf sync between
++    // different drivers (e.g. i915 -> nvidia) is not reliable, so make sure the copy is complete
++    // before the target samples it; otherwise it can show partially written (scrambled) content.
++    if target.is_some() {
++        if let Some(sync) = existing_sync_point.take() {
++            if let Err(err) = sync.wait() {
++                debug!(?err, "failed to wait for cross-device shadow copy");
++            }
++        }
++    }
++
+     // shadow buffer contains our copy and is readable by target and the original buffer was never migrated
+     Ok(())
+ }
+@@ -2910,6 +2942,7 @@ fn import_dmabuf_internal<R, T>(
+     dmabuf: &Dmabuf,
+     mut texture: MultiTexture,
+     damage: Option<&[Rectangle<i32, BufferCoords>]>,
++    defer_copy: bool,
+ ) -> Result<MultiTexture, Error<R, T>>
+ where
+     R: GraphicsApi + 'static,
+@@ -2933,9 +2966,20 @@ where
+     if src_node == *render.node() {
+         // when we are on the same node, we are done
+         Ok(texture)
++    } else if defer_copy {
++        // the compositor expects to scan this buffer out directly: skip the copy, keep whatever
++        // older copy the render device has, and copy everything next time
++        trace!("deferring cross-gpu copy from {src_node:?} to {:?}", render.node());
++        texture.0.lock().unwrap().needs_full_copy = true;
++        Ok(texture)
+     } else {
+         // else we need to copy
+         let mut texture_internal = texture.0.lock().unwrap();
++        let damage = if std::mem::take(&mut texture_internal.needs_full_copy) {
++            None
++        } else {
++            damage
++        };
+         let target_id = render.renderer().context_id().erased();
+         let mut target_texture = texture_internal.textures.remove(&target_id);
+ 
+@@ -3760,6 +3804,9 @@ where
+         let dmabuf = get_dmabuf(buffer).expect("import_dma_buffer without checking buffer type?");
+         let texture = MultiTexture::from_surface(surface, dmabuf.size(), dmabuf.format());
+         let texture_ref = texture.0.clone();
++        let defer_copy = surface
++            .and_then(|surface| surface.data_map.get::<DeferCrossGpuCopy>())
++            .is_some_and(|defer| defer.0.load(std::sync::atomic::Ordering::Relaxed));
+         let res = import_dmabuf_internal::<R, T>(
+             unsafe { *self.render },
+             self.target.as_mut().map(|x| &mut ***x),
+@@ -3767,6 +3814,7 @@ where
+             dmabuf,
+             texture,
+             Some(damage),
++            defer_copy,
+         );
+         if res.is_ok() {
+             if let Some(surface) = surface {
+@@ -3808,6 +3856,7 @@ where
+             dmabuf,
+             texture,
+             damage,
++            false,
+         )
+     }
+ 
+-- 
+2.56.1
+
