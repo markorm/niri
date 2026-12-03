@@ -3274,17 +3274,11 @@ fn hybrid_surface_dmabuf_feedback(
         scanout_native.len(),
     );
 
-    let builder = DmabufFeedbackBuilder::new(primary_render_node.dev_id(), primary_formats);
-    let render = builder
-        .clone()
-        .add_preference_tranche(
-            surface_render_node.dev_id(),
-            TrancheFlags::empty(),
-            device_native.clone(),
-            4..=6,
-        )
-        .build()?;
-    let scanout = builder
+    // One feedback for both cases. With different render and scanout feedbacks, a client whose
+    // element alternates between "scanout failed" and "composited" (e.g. a windowed game while
+    // overlay planes are tried) gets told to switch modifiers every frame; NVIDIA's WSI then
+    // recreates its swapchain each time, which measured at ~40 new buffers per second.
+    let scanout = DmabufFeedbackBuilder::new(primary_render_node.dev_id(), primary_formats)
         .add_preference_tranche(
             surface_scanout_node.dev_id(),
             TrancheFlags::Scanout,
@@ -3298,6 +3292,7 @@ fn hybrid_surface_dmabuf_feedback(
             4..=6,
         )
         .build()?;
+    let render = scanout.clone();
     Ok(SurfaceDmabufFeedback { render, scanout })
 }
 
