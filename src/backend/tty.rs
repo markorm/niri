@@ -95,6 +95,10 @@ pub struct Tty {
     primary_render_node: DrmNode,
     // Ignored DRM nodes.
     ignored_nodes: HashSet<DrmNode>,
+    // niri-rtx: surfaces seen with buffers from a non-primary GPU. Code that renders with the
+    // plain primary GlesRenderer (screenshots, screencopy, screencasts, snapshots) can't import
+    // those, so with_primary_renderer() first copies them to the primary GPU.
+    hybrid_surfaces: Vec<smithay::reexports::wayland_server::Weak<WlSurface>>,
     // Devices indexed by DRM node (not necessarily the render node).
     devices: HashMap<DrmNode, OutputDevice>,
     // The dma-buf global corresponds to the output device (the primary GPU). It is only `Some()`
@@ -538,6 +542,7 @@ impl Tty {
             primary_node,
             primary_render_node,
             ignored_nodes: HashSet::new(),
+            hybrid_surfaces: Vec::new(),
             devices: HashMap::new(),
             dmabuf_global: None,
             update_output_config_on_resume: false,
@@ -1939,6 +1944,9 @@ impl Tty {
         &mut self,
         f: impl FnOnce(&mut GlesRenderer) -> T,
     ) -> Option<T> {
+        // niri-rtx
+        self.hybrid_copy_surfaces_to_primary();
+
         let mut renderer = self
             .gpu_manager
             .single_renderer(&self.primary_render_node)
@@ -2317,6 +2325,69 @@ impl Tty {
         false
     }
 
+    // niri-rtx: give the plain primary GlesRenderer a texture for every non-primary-GPU buffer
+    // of the surfaces recorded in early_import(), by importing them through the multi-GPU
+    // renderer (which copies them to the primary GPU) and storing the resulting primary-GPU
+    // texture in the surface state, as if the GlesRenderer had imported the buffer itself.
+    // Only runs when someone renders with the primary GlesRenderer, and only copies each buffer
+    // once (the texture is dropped on the next commit).
+    fn hybrid_copy_surfaces_to_primary(&mut self) {
+        self.hybrid_surfaces.retain(|w| w.upgrade().is_ok());
+        if self.hybrid_surfaces.is_empty() {
+            return;
+        }
+        let primary = self.primary_render_node;
+        let Ok(mut renderer) = self.gpu_manager.single_renderer(&primary) else {
+            return;
+        };
+        let gles_id = smithay::backend::renderer::Renderer::context_id(renderer.as_gles_renderer());
+        let multi_id = smithay::backend::renderer::Renderer::context_id(&renderer);
+
+        for weak in &self.hybrid_surfaces {
+            let Ok(surface) = weak.upgrade() else {
+                continue;
+            };
+            with_surface_tree_downward(
+                &surface,
+                (),
+                |_, _, _| TraversalAction::DoChildren(()),
+                |_, states, _| {
+                    let Some(data) = states.data_map.get::<RendererSurfaceStateUserData>() else {
+                        return;
+                    };
+                    {
+                        let data = data.lock().unwrap();
+                        let Some(buffer) = data.buffer() else { return };
+                        let node = get_dmabuf(buffer).ok().and_then(|d| d.node());
+                        if !node.is_some_and(|n| n != primary) {
+                            return;
+                        }
+                        if data.texture(gles_id.clone()).is_some() {
+                            return;
+                        }
+                    }
+                    if let Err(err) =
+                        smithay::backend::renderer::utils::import_surface(&mut renderer, states)
+                    {
+                        debug!("hybrid: error copying surface to primary GPU: {err:?}");
+                        return;
+                    }
+                    let mut data = data.lock().unwrap();
+                    let texture = data.texture(multi_id.clone()).and_then(
+                        |t: &smithay::backend::renderer::multigpu::MultiTexture| {
+                            t.get::<GbmGlesBackend<GlesRenderer, DeviceFd>>(&gles_id)
+                        },
+                    );
+                    match texture {
+                        Some(texture) => data.insert_texture(gles_id.clone(), texture),
+                        None => debug!("hybrid: copy produced no primary-GPU texture"),
+                    }
+                },
+                |_, _, _| true,
+            );
+        }
+    }
+
     pub fn early_import(&mut self, surface: &WlSurface) {
         // niri-rtx: early import would start a copy of non-primary-GPU buffers to the primary GPU
         // on every commit, even while we render them on their own GPU. Skip it for those.
@@ -2325,6 +2396,12 @@ impl Tty {
                 .into_iter()
                 .any(|n| n.is_some_and(|n| n != self.primary_render_node))
         {
+            if !self.hybrid_surfaces.iter().any(|w| w == surface) {
+                self.hybrid_surfaces
+                    .push(smithay::reexports::wayland_server::Resource::downgrade(
+                        surface,
+                    ));
+            }
             return;
         }
 

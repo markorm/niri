@@ -1,0 +1,40 @@
+From 057d1e7bf55f537db12c739af7d54750570fc10a Mon Sep 17 00:00:00 2001
+From: Mark Ormandy <mark@orm.nz>
+Date: Thu, 3 Dec 2026 20:24:28 +0700
+Subject: [PATCH 4/4] renderer/utils: RendererSurfaceState::insert_texture
+
+Lets a compositor supply a texture for a renderer that can't import the
+buffer itself (e.g. a copy made through the multi-GPU renderer).
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ src/backend/renderer/utils/wayland.rs | 13 +++++++++++++
+ 1 file changed, 13 insertions(+)
+
+diff --git a/src/backend/renderer/utils/wayland.rs b/src/backend/renderer/utils/wayland.rs
+index ef9f5ed6..3c206658 100644
+--- a/src/backend/renderer/utils/wayland.rs
++++ b/src/backend/renderer/utils/wayland.rs
+@@ -325,6 +325,19 @@ impl RendererSurfaceState {
+         self.textures.get(&id.erased()).and_then(|e| e.downcast_ref())
+     }
+ 
++    /// Stores a texture for the specified renderer context, as if [`import_surface`] had imported
++    /// the current buffer with that renderer.
++    ///
++    /// Lets a compositor provide a texture obtained another way (e.g. a copy made through a
++    /// multi-GPU renderer) for a renderer that can't import the buffer itself. It is dropped like
++    /// any other texture on the next buffer commit.
++    pub fn insert_texture<T>(&mut self, id: ContextId<T>, texture: T)
++    where
++        T: Texture + 'static,
++    {
++        self.textures.insert(id.erased(), Box::new(texture));
++    }
++
+     /// Gets the opaque regions of this surface
+     pub fn opaque_regions(&self) -> Option<&[Rectangle<i32, Logical>]> {
+         // If the surface is unmapped there can be no opaque regions
+-- 
+2.56.1
+

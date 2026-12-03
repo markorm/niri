@@ -1,7 +1,7 @@
 From 97bb0c977713cfbf62234457b18a094e283343f5 Mon Sep 17 00:00:00 2001
 From: Mark Ormandy <mark@orm.nz>
 Date: Thu, 3 Dec 2026 20:01:22 +0700
-Subject: [PATCH 2/3] multigpu: pad cross-device shadow buffers to 64 pixels
+Subject: [PATCH 2/4] multigpu: pad cross-device shadow buffers to 64 pixels
 
 The allocating device only aligns the linear pitch to its own needs (64 bytes
 on Intel); NVIDIA sampled such buffers sheared. Pad the width so the pitch is
