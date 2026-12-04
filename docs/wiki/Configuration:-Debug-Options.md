@@ -21,6 +21,7 @@ debug {
     render-drm-device "/dev/dri/renderD129"
     ignore-drm-device "/dev/dri/renderD128"
     ignore-drm-device "/dev/dri/renderD130"
+    render-on-output-drm-device
     force-pipewire-invalid-modifier
     disable-pipewire-dmabuf
     dbus-interfaces-in-non-session-instances
@@ -146,6 +147,31 @@ Useful for GPU passthrough when you don't want niri to open a certain device.
 debug {
     ignore-drm-device "/dev/dri/renderD128"
     ignore-drm-device "/dev/dri/renderD130"
+}
+```
+
+### `render-on-output-drm-device`
+
+<sup>Since: next release</sup>
+
+Composite a monitor on the GPU it is connected to, rather than on the primary GPU, while it shows a window that renders on that GPU.
+
+This is meant for laptops and desktops with an integrated and a discrete GPU, where a monitor is connected to the discrete GPU.
+Normally, a game running on the discrete GPU has its frames copied to the primary (integrated) GPU for compositing, and the result copied back to the discrete GPU for display.
+With this option, niri composites that monitor on the discrete GPU while the game is visible on it, so the game's frames are used directly, and scanned out without compositing when fullscreen.
+The other windows on that monitor are copied over to the discrete GPU when they change.
+When no such window is visible, niri composites on the primary GPU as usual, so the discrete GPU is only used while needed.
+
+niri detects windows that render on the monitor's GPU from their buffers, so no window rules are needed.
+Clients are offered that GPU's own buffer formats for this; a client that ignores them keeps working as before, but gets no benefit.
+
+Known limitations: xray background effects are not drawn while a monitor is composited on its own GPU, and some niri UI (the screenshot UI, the window switcher, the hotkey overlay) switches the monitor back to the primary GPU while open.
+
+Changing this option requires restarting niri.
+
+```kdl
+debug {
+    render-on-output-drm-device
 }
 ```
 

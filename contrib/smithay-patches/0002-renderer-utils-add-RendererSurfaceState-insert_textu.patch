@@ -1,0 +1,64 @@
+From c9a96981bd3185a7e0174fb9569bfc7343bc4d6a Mon Sep 17 00:00:00 2001
+From: Mark Ormandy <mark@orm.nz>
+Date: Fri, 4 Dec 2026 22:57:06 +0000
+Subject: [PATCH 2/2] renderer/utils: add RendererSurfaceState::insert_texture
+
+Lets a compositor store a texture it obtained another way, for example
+a copy made through the multi-GPU renderer, for a renderer that can't
+import the surface's buffer itself. The compositor can then render the
+surface with that renderer as usual.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01QZ8dggK2JRPMDFpAH5PrsY
+---
+ CHANGELOG.md                          |  3 +++
+ src/backend/renderer/utils/wayland.rs | 19 +++++++++++++++++++
+ 2 files changed, 22 insertions(+)
+
+diff --git a/CHANGELOG.md b/CHANGELOG.md
+index 56fcccbf..f308d5c0 100644
+--- a/CHANGELOG.md
++++ b/CHANGELOG.md
+@@ -308,6 +308,9 @@ corresponding `Renderer` method to every enumerated device. `GpuManager::invalid
+ additionally drops the buffers cached for copying between a render and a target node, which no
+ `Renderer` owns.
+ 
++Added `RendererSurfaceState::insert_texture`, which stores a texture for a renderer that could not
++import the surface's buffer itself, for example a copy made through the multi-GPU renderer.
++
+ ### Bugfixes
+ 
+ Shadow buffers that `MultiRenderer` copies into for another device are now padded so their row
+diff --git a/src/backend/renderer/utils/wayland.rs b/src/backend/renderer/utils/wayland.rs
+index ef9f5ed6..8c52e37b 100644
+--- a/src/backend/renderer/utils/wayland.rs
++++ b/src/backend/renderer/utils/wayland.rs
+@@ -325,6 +325,25 @@ impl RendererSurfaceState {
+         self.textures.get(&id.erased()).and_then(|e| e.downcast_ref())
+     }
+ 
++    /// Stores a texture of the current buffer for the specified renderer context.
++    ///
++    /// Lets a compositor provide a texture obtained another way, for example a copy made through
++    /// the multi-GPU renderer, for a renderer that can't import the buffer itself. Rendering the
++    /// surface with that renderer then uses this texture, and [`import_surface`] won't try to
++    /// import the buffer again.
++    ///
++    /// The texture must be usable by that exact renderer context and hold the buffer's contents
++    /// starting at its origin; it may be larger than the buffer. It replaces any texture already
++    /// stored for that context, and is dropped like any other texture on the next buffer commit.
++    pub fn insert_texture<T>(&mut self, id: ContextId<T>, texture: T)
++    where
++        T: Texture + Send + Sync + 'static,
++    {
++        // The damage seen by this renderer (`renderer_seen`) is left as is: the next import for
++        // it then gets more damage than needed, never less.
++        self.textures.insert(id.erased(), Box::new(texture));
++    }
++
+     /// Gets the opaque regions of this surface
+     pub fn opaque_regions(&self) -> Option<&[Rectangle<i32, Logical>]> {
+         // If the surface is unmapped there can be no opaque regions
+-- 
+2.43.0
+

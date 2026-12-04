@@ -1,7 +1,7 @@
-# niri-rtx: Smithay patches
+# Smithay patches for this fork
 
-This branch builds against a local Smithay at `../smithay` (see `Cargo.toml`).
-To recreate it:
+This branch builds against a local Smithay checkout at `../smithay` (see `Cargo.toml`): upstream
+Smithay at the revision upstream niri pins, plus the patches in this directory. To recreate it:
 
 ```sh
 git clone https://github.com/Smithay/smithay.git ../smithay
@@ -10,7 +10,17 @@ git checkout -b niri-rtx 54cf9c10fe214066f2e69f43784aafde0d921682
 git am ../niri/contrib/smithay-patches/*.patch
 ```
 
-- 0001: `DeferCrossGpuCopy` surface marker (unused by niri so far) + a CPU wait
-  after cross-device shadow copies (reverted again in 0003).
-- 0002: pad cross-device shadow buffers to 64 px so NVIDIA reads Intel-made
-  linear buffers correctly (fixes scrambled windows on RTX-composited outputs).
+To update an existing checkout, reset it to that revision and apply the patches again:
+
+```sh
+cd ../smithay
+git checkout niri-rtx
+git reset --hard 54cf9c10fe214066f2e69f43784aafde0d921682
+git am ../niri/contrib/smithay-patches/*.patch
+```
+
+- 0001: pads shadow buffers that the multi-GPU renderer copies into for another GPU, so their
+  row pitch is a multiple of 256 bytes. Without it, NVIDIA and AMD show Intel-rendered windows
+  sheared (scrambled) on a monitor composited on the discrete GPU.
+- 0002: `RendererSurfaceState::insert_texture`, used to give the primary renderer a copy of
+  windows rendered on another GPU, so that screenshots and screencasts include them.

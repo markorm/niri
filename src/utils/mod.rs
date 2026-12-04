@@ -15,6 +15,7 @@ use bitflags::bitflags;
 use directories::UserDirs;
 use git_version::git_version;
 use niri_config::{Config, OutputName};
+use smithay::backend::drm::DrmNode;
 use smithay::backend::renderer::utils::{
     with_renderer_surface_state, RendererSurfaceStateUserData,
 };
@@ -26,7 +27,10 @@ use smithay::reexports::wayland_protocols::xdg::shell::server::xdg_toplevel;
 use smithay::reexports::wayland_server::protocol::wl_surface::WlSurface;
 use smithay::reexports::wayland_server::{Client, DisplayHandle, Resource as _};
 use smithay::utils::{Coordinate, Logical, Point, Rectangle, Size, Transform};
-use smithay::wayland::compositor::{send_surface_state, with_states, SurfaceData};
+use smithay::wayland::compositor::{
+    send_surface_state, with_states, with_surface_tree_downward, SurfaceData, TraversalAction,
+};
+use smithay::wayland::dmabuf::get_dmabuf;
 use smithay::wayland::fractional_scale::with_fractional_scale;
 use smithay::wayland::shell::xdg::{
     ToplevelCachedState, ToplevelConfigure, ToplevelState, ToplevelSurface, XdgToplevelSurfaceData,
@@ -605,6 +609,35 @@ pub fn cause_panic() {
     let a = Duration::from_secs(1);
     let b = Duration::from_secs(2);
     let _ = a - b;
+}
+
+/// Whether a buffer in the surface tree is a dma-buf tagged with a DRM node matching `pred`.
+///
+/// The tag (`Dmabuf::node()`) is the GPU that the buffer imports on, see
+/// `Tty::import_dmabuf()`.
+pub fn surface_tree_has_dmabuf_from(
+    surface: &WlSurface,
+    mut pred: impl FnMut(DrmNode) -> bool,
+) -> bool {
+    let mut found = false;
+    with_surface_tree_downward(
+        surface,
+        (),
+        |_, _, _| TraversalAction::DoChildren(()),
+        |_, states, _| {
+            let Some(data) = states.data_map.get::<RendererSurfaceStateUserData>() else {
+                return;
+            };
+            let data = data.lock().unwrap();
+            let node = data
+                .buffer()
+                .and_then(|b| get_dmabuf(b).ok())
+                .and_then(|d| d.node());
+            found |= node.is_some_and(&mut pred);
+        },
+        |_, _, _| true,
+    );
+    found
 }
 
 #[cfg(test)]

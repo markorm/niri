@@ -20,7 +20,7 @@ use niri_ipc::{HSyncPolarity, VSyncPolarity};
 use smithay::backend::allocator::dmabuf::Dmabuf;
 use smithay::backend::allocator::format::FormatSet;
 use smithay::backend::allocator::gbm::{GbmAllocator, GbmBufferFlags, GbmDevice};
-use smithay::backend::allocator::{Buffer as _, Format, Fourcc};
+use smithay::backend::allocator::{Format, Fourcc};
 use smithay::backend::drm::compositor::{DrmCompositor, FrameFlags, PrimaryPlaneElement};
 use smithay::backend::drm::exporter::gbm::GbmFramebufferExporter;
 use smithay::backend::drm::{
@@ -30,12 +30,11 @@ use smithay::backend::egl::context::ContextPriority;
 use smithay::backend::egl::{EGLDevice, EGLDisplay};
 use smithay::backend::input::InputTime;
 use smithay::backend::libinput::{LibinputInputBackend, LibinputSessionInterface};
-use smithay::backend::renderer::element::RenderElementPresentationState;
 use smithay::backend::renderer::gles::GlesRenderer;
 use smithay::backend::renderer::multigpu::gbm::GbmGlesBackend;
-use smithay::backend::renderer::multigpu::{GpuManager, MultiFrame, MultiRenderer};
-use smithay::backend::renderer::utils::RendererSurfaceStateUserData;
-use smithay::backend::renderer::{DebugFlags, ImportDma, ImportEgl, RendererSuper};
+use smithay::backend::renderer::multigpu::{GpuManager, MultiFrame, MultiRenderer, MultiTexture};
+use smithay::backend::renderer::utils::{import_surface, RendererSurfaceStateUserData};
+use smithay::backend::renderer::{DebugFlags, ImportDma, ImportEgl, Renderer, RendererSuper};
 use smithay::backend::session::libseat::LibSeatSession;
 use smithay::backend::session::{Event as SessionEvent, Session};
 use smithay::backend::udev::{self, UdevBackend, UdevEvent};
@@ -54,6 +53,7 @@ use smithay::reexports::input::Libinput;
 use smithay::reexports::rustix::fs::OFlags;
 use smithay::reexports::wayland_protocols;
 use smithay::reexports::wayland_server::protocol::wl_surface::WlSurface;
+use smithay::reexports::wayland_server::{Resource as _, Weak};
 use smithay::utils::{DeviceFd, Transform};
 use smithay::wayland::compositor::{with_surface_tree_downward, TraversalAction};
 use smithay::wayland::dmabuf::{get_dmabuf, DmabufFeedback, DmabufFeedbackBuilder, DmabufGlobal};
@@ -72,7 +72,10 @@ use crate::niri::{Niri, RedrawState, State};
 use crate::render_helpers::debug::draw_damage;
 use crate::render_helpers::renderer::AsGlesRenderer;
 use crate::render_helpers::{resources, shaders, RenderCtx, RenderTarget};
-use crate::utils::{get_monotonic_time, is_laptop_panel, logical_output, PanelOrientation};
+use crate::utils::{
+    get_monotonic_time, is_laptop_panel, logical_output, surface_tree_has_dmabuf_from,
+    PanelOrientation,
+};
 
 // When copying from rendering Nvidia dGPU to target iGPU,
 // it only understands X/Abgr and not X/Argb.
@@ -95,10 +98,13 @@ pub struct Tty {
     primary_render_node: DrmNode,
     // Ignored DRM nodes.
     ignored_nodes: HashSet<DrmNode>,
-    // niri-rtx: surfaces seen with buffers from a non-primary GPU. Code that renders with the
-    // plain primary GlesRenderer (screenshots, screencopy, screencasts, snapshots) can't import
-    // those, so with_primary_renderer() first copies them to the primary GPU.
-    hybrid_surfaces: Vec<smithay::reexports::wayland_server::Weak<WlSurface>>,
+    // Whether outputs driven by a secondary GPU may be composited on that GPU, see
+    // `debug.render-on-output-drm-device`. Read once at startup, like the primary render node.
+    render_on_output_gpu: bool,
+    // Surfaces that had buffers only a secondary GPU can import. The plain primary GlesRenderer
+    // (screenshots, screencasts, snapshots) can't render those, so with_primary_renderer() first
+    // copies them to the primary GPU.
+    secondary_gpu_surfaces: Vec<Weak<WlSurface>>,
     // Devices indexed by DRM node (not necessarily the render node).
     devices: HashMap<DrmNode, OutputDevice>,
     // The dma-buf global corresponds to the output device (the primary GPU). It is only `Some()`
@@ -384,15 +390,8 @@ struct Surface {
     compositor: GbmDrmCompositor,
     connector: connector::Handle,
     dmabuf_feedback: Option<SurfaceDmabufFeedback>,
-    // niri-rtx: replaces dmabuf_feedback when hybrid-gpu-direct-scanout is on and this output is
-    // driven by a non-primary GPU. See hybrid_surface_dmabuf_feedback().
-    hybrid_feedback: Option<SurfaceDmabufFeedback>,
-    // niri-rtx: whether the last frame was composited on this output's own GPU.
-    hybrid_active: bool,
-    // niri-rtx: last reason the output wasn't composited on its own GPU, to log only changes.
-    hybrid_last_reason: &'static str,
-    // niri-rtx: last logged plane usage summary, to log only changes.
-    hybrid_last_planes: String,
+    /// Whether the last frame was composited on this output's own (secondary) GPU.
+    on_output_gpu: bool,
     gamma_props: Option<GammaProps>,
     /// Gamma change to apply upon session resume.
     pending_gamma_change: Option<Option<Vec<u16>>>,
@@ -533,6 +532,8 @@ impl Tty {
         }
         info!("using as the render node: {node_path}");
 
+        let render_on_output_gpu = config.borrow().debug.render_on_output_drm_device;
+
         Ok(Self {
             config,
             session,
@@ -542,7 +543,8 @@ impl Tty {
             primary_node,
             primary_render_node,
             ignored_nodes: HashSet::new(),
-            hybrid_surfaces: Vec::new(),
+            render_on_output_gpu,
+            secondary_gpu_surfaces: Vec::new(),
             devices: HashMap::new(),
             dmabuf_global: None,
             update_output_config_on_resume: false,
@@ -860,29 +862,14 @@ impl Tty {
             }
         };
 
-        // niri-rtx: set up niri's shaders and resources on non-primary GPUs too, so that outputs
-        // can be composited on the GPU driving them (hybrid-gpu-direct-scanout).
+        // Compositing an output on its own GPU needs niri's shaders on that GPU too.
         if let Some(node) = render_node.filter(|n| *n != self.primary_render_node) {
-            if self.config.borrow().debug.hybrid_gpu_direct_scanout {
+            if self.render_on_output_gpu {
                 match self.gpu_manager.single_renderer(&node) {
                     Ok(mut renderer) => {
-                        let gles_renderer = renderer.as_gles_renderer();
-                        resources::init(gles_renderer);
-                        shaders::init(gles_renderer);
-                        let config = self.config.borrow();
-                        let anim = &config.animations;
-                        if let Some(src) = anim.window_resize.custom_shader.as_deref() {
-                            shaders::set_custom_resize_program(gles_renderer, Some(src));
-                        }
-                        if let Some(src) = anim.window_close.custom_shader.as_deref() {
-                            shaders::set_custom_close_program(gles_renderer, Some(src));
-                        }
-                        if let Some(src) = anim.window_open.custom_shader.as_deref() {
-                            shaders::set_custom_open_program(gles_renderer, Some(src));
-                        }
-                        debug!("hybrid: initialized shaders on {node}");
+                        init_renderer(renderer.as_gles_renderer(), &self.config.borrow());
                     }
-                    Err(err) => warn!("hybrid: error creating renderer for {node}: {err:?}"),
+                    Err(err) => warn!("error creating renderer for {node}: {err:?}"),
                 }
             }
         }
@@ -903,21 +890,7 @@ impl Tty {
                 debug!("bound legacy EGL to wl_display");
             }
 
-            let gles_renderer = renderer.as_gles_renderer();
-            resources::init(gles_renderer);
-            shaders::init(gles_renderer);
-
-            let config = self.config.borrow();
-            if let Some(src) = config.animations.window_resize.custom_shader.as_deref() {
-                shaders::set_custom_resize_program(gles_renderer, Some(src));
-            }
-            if let Some(src) = config.animations.window_close.custom_shader.as_deref() {
-                shaders::set_custom_close_program(gles_renderer, Some(src));
-            }
-            if let Some(src) = config.animations.window_open.custom_shader.as_deref() {
-                shaders::set_custom_open_program(gles_renderer, Some(src));
-            }
-            drop(config);
+            init_renderer(renderer.as_gles_renderer(), &self.config.borrow());
 
             niri.update_shaders();
 
@@ -937,33 +910,20 @@ impl Tty {
 
             // Update the dmabuf feedbacks for all surfaces.
             for (node, device) in self.devices.iter_mut() {
-                // niri-rtx
-                let hybrid_formats = hybrid_device_formats(
+                let output_gpu_formats = output_gpu_formats(
                     &mut self.gpu_manager,
-                    &self.config.borrow(),
+                    self.render_on_output_gpu,
                     self.primary_render_node,
                     device.render_node,
                 );
                 for surface in device.surfaces.values_mut() {
-                    if let Some(device_formats) = hybrid_formats.clone() {
-                        match hybrid_surface_dmabuf_feedback(
-                            &surface.compositor,
-                            primary_formats.clone(),
-                            self.primary_render_node,
-                            device.render_node.unwrap(),
-                            *node,
-                            device_formats,
-                        ) {
-                            Ok(feedback) => surface.hybrid_feedback = Some(feedback),
-                            Err(err) => warn!("hybrid: error building dmabuf feedback: {err:?}"),
-                        }
-                    }
                     match surface_dmabuf_feedback(
                         &surface.compositor,
                         primary_formats.clone(),
                         self.primary_render_node,
                         device.render_node,
                         *node,
+                        output_gpu_formats.clone(),
                     ) {
                         Ok(feedback) => {
                             surface.dmabuf_feedback = Some(feedback);
@@ -1589,30 +1549,14 @@ impl Tty {
         }
 
         let mut dmabuf_feedback = None;
-        // niri-rtx
-        let mut hybrid_feedback = None;
         if let Ok(primary_renderer) = self.gpu_manager.single_renderer(&self.primary_render_node) {
             let primary_formats = primary_renderer.dmabuf_formats();
-
-            // niri-rtx
-            if let Some(device_formats) = hybrid_device_formats(
+            let output_gpu_formats = output_gpu_formats(
                 &mut self.gpu_manager,
-                &self.config.borrow(),
+                self.render_on_output_gpu,
                 self.primary_render_node,
                 device.render_node,
-            ) {
-                match hybrid_surface_dmabuf_feedback(
-                    &compositor,
-                    primary_formats.clone(),
-                    self.primary_render_node,
-                    device.render_node.unwrap(),
-                    node,
-                    device_formats,
-                ) {
-                    Ok(feedback) => hybrid_feedback = Some(feedback),
-                    Err(err) => warn!("hybrid: error building dmabuf feedback: {err:?}"),
-                }
-            }
+            );
 
             match surface_dmabuf_feedback(
                 &compositor,
@@ -1620,6 +1564,7 @@ impl Tty {
                 self.primary_render_node,
                 device.render_node,
                 node,
+                output_gpu_formats,
             ) {
                 Ok(feedback) => {
                     dmabuf_feedback = Some(feedback);
@@ -1656,10 +1601,7 @@ impl Tty {
             connector: connector.handle(),
             compositor,
             dmabuf_feedback,
-            hybrid_feedback,
-            hybrid_active: false,
-            hybrid_last_reason: "",
-            hybrid_last_planes: String::new(),
+            on_output_gpu: false,
             gamma_props,
             pending_gamma_change: None,
             vblank_frame: None,
@@ -1944,14 +1886,28 @@ impl Tty {
         &mut self,
         f: impl FnOnce(&mut GlesRenderer) -> T,
     ) -> Option<T> {
-        // niri-rtx
-        self.hybrid_copy_surfaces_to_primary();
+        self.import_secondary_gpu_surfaces_on_primary();
 
         let mut renderer = self
             .gpu_manager
             .single_renderer(&self.primary_render_node)
             .ok()?;
         Some(f(renderer.as_gles_renderer()))
+    }
+
+    pub fn with_each_renderer(&mut self, mut f: impl FnMut(&mut GlesRenderer)) {
+        let primary = self.primary_render_node;
+        let secondary = self
+            .devices
+            .values()
+            .filter_map(|d| d.render_node)
+            .filter(|node| self.render_on_output_gpu && *node != primary);
+        let nodes: Vec<_> = std::iter::once(primary).chain(secondary).collect();
+        for node in nodes {
+            if let Ok(mut renderer) = self.gpu_manager.single_renderer(&node) {
+                f(renderer.as_gles_renderer());
+            }
+        }
     }
 
     pub fn primary_render_node(&mut self) -> Option<DrmNode> {
@@ -1995,46 +1951,33 @@ impl Tty {
             return rv;
         }
 
-        // niri-rtx: hybrid-GPU compositing. If this output is driven by a non-primary GPU and
-        // shows a window whose buffers come from that GPU (i.e. the client renders on it, e.g. a
-        // game on the dGPU), composite the whole output on that GPU: those buffers are then used
-        // in place (and scanned out directly when fullscreen), and only the other clients'
-        // buffers get copied over, when they change.
-        let mut on_output_gpu = false;
-        if let (Some(_), Some(device_node)) = (&surface.hybrid_feedback, device.render_node) {
-            match niri.hybrid_render_on_output_gpu(output, device_node) {
-                Ok(()) => on_output_gpu = true,
-                Err(reason) => {
-                    if reason != surface.hybrid_last_reason {
-                        debug!(
-                            "hybrid: {} on primary GPU: {reason}",
-                            surface.name.connector
-                        );
-                        surface.hybrid_last_reason = reason;
-                    }
+        // With render-on-output-drm-device, an output driven by a secondary GPU is composited on
+        // that GPU while it shows a window that renders there, such as a game on a discrete GPU.
+        // That window's buffers are then used as they are (and scanned out directly when
+        // possible), instead of being copied to the primary GPU for compositing and the frame
+        // copied back. The other windows' buffers get copied over when they change.
+        let output_gpu = device
+            .render_node
+            .filter(|node| self.render_on_output_gpu && *node != self.primary_render_node);
+        let decision = output_gpu.map(|node| niri.can_composite_on_gpu(output, node));
+        let on_output_gpu = matches!(decision, Some(Ok(())));
+        if on_output_gpu != surface.on_output_gpu {
+            let connector = &surface.name.connector;
+            match decision {
+                Some(Err(reason)) => {
+                    debug!("{connector}: compositing on the primary GPU: {reason}")
                 }
+                _ => debug!("{connector}: compositing on its own GPU"),
             }
-        }
-        if on_output_gpu != surface.hybrid_active {
-            debug!(
-                "hybrid: {} now composited on {}",
-                surface.name.connector,
-                if on_output_gpu {
-                    "its own GPU"
-                } else {
-                    "the primary GPU"
-                }
-            );
-            surface.hybrid_active = on_output_gpu;
-            surface.hybrid_last_reason = "";
-            // Switching renderers: don't trust buffer ages.
+            surface.on_output_gpu = on_output_gpu;
+            // The swapchain buffers were last drawn by the other GPU, so their ages say nothing
+            // about the damage this renderer has seen.
             surface.compositor.reset_buffer_ages();
         }
 
-        let render_node = if on_output_gpu {
-            device.render_node.unwrap()
-        } else {
-            self.primary_render_node
+        let render_node = match output_gpu {
+            Some(node) if on_output_gpu => node,
+            _ => self.primary_render_node,
         };
 
         let mut renderer = match self.gpu_manager.renderer(
@@ -2050,16 +1993,13 @@ impl Tty {
         };
 
         // Render the elements.
-        niri.hybrid_secondary_gpu.set(on_output_gpu);
-        let mut elements = {
-            let ctx = RenderCtx {
-                renderer: &mut renderer,
-                target: RenderTarget::Output,
-                xray: None,
-            };
-            niri.render_to_vec(ctx, output, true)
+        niri.set_composited_on_secondary_gpu(output, on_output_gpu);
+        let ctx = RenderCtx {
+            renderer: &mut renderer,
+            target: RenderTarget::Output,
+            xray: None,
         };
-        niri.hybrid_secondary_gpu.set(false);
+        let mut elements = niri.render_to_vec(ctx, output, true);
 
         // Visualize the damage, if enabled.
         if niri.debug_draw_damage {
@@ -2110,7 +2050,7 @@ impl Tty {
                         .debug
                         .wait_for_frame_completion_before_queueing;
                 if needs_sync {
-                    if let PrimaryPlaneElement::Swapchain(element) = &res.primary_element {
+                    if let PrimaryPlaneElement::Swapchain(element) = res.primary_element {
                         let _span = tracy_client::span!("wait for completion");
                         if let Err(err) = element.sync.wait() {
                             warn!("error waiting for frame completion: {err:?}");
@@ -2120,41 +2060,7 @@ impl Tty {
 
                 niri.update_primary_scanout_output(output, &res.states);
 
-                // niri-rtx: log which planes were used (on change), to see whether a client buffer
-                // got scanned out directly (primary or overlay plane) instead of composited.
-                if surface.hybrid_feedback.is_some() {
-                    let zero_copy = res
-                        .states
-                        .states
-                        .values()
-                        .filter(|s| {
-                            matches!(
-                                s.presentation_state,
-                                RenderElementPresentationState::ZeroCopy
-                            )
-                        })
-                        .count();
-                    let primary = match &res.primary_element {
-                        PrimaryPlaneElement::Swapchain(_) => "composited",
-                        PrimaryPlaneElement::Element(_) => "client buffer",
-                    };
-                    let summary = format!(
-                        "primary plane: {primary}, overlay planes: {}, zero-copy elements: {zero_copy}, \
-                         composited on {}",
-                        res.overlay_elements.len(),
-                        if surface.hybrid_active { "own GPU" } else { "primary GPU" },
-                    );
-                    if summary != surface.hybrid_last_planes {
-                        debug!("hybrid: {}: {summary}", surface.name.connector);
-                        surface.hybrid_last_planes = summary;
-                    }
-                }
-                // niri-rtx: hybrid feedback replaces upstream's on non-primary-GPU outputs.
-                let feedback = surface
-                    .hybrid_feedback
-                    .as_ref()
-                    .or(surface.dmabuf_feedback.as_ref());
-                if let Some(dmabuf_feedback) = feedback {
+                if let Some(dmabuf_feedback) = surface.dmabuf_feedback.as_ref() {
                     niri.send_dmabuf_feedbacks(output, dmabuf_feedback, &res.states);
                 }
 
@@ -2243,9 +2149,8 @@ impl Tty {
     }
 
     pub fn import_dmabuf(&mut self, dmabuf: &Dmabuf) -> bool {
-        // niri-rtx
-        if self.config.borrow().debug.hybrid_gpu_direct_scanout {
-            return self.import_dmabuf_hybrid(dmabuf);
+        if self.render_on_output_gpu {
+            return self.import_dmabuf_on_any_gpu(dmabuf);
         }
 
         let mut renderer = match self.gpu_manager.single_renderer(&self.primary_render_node) {
@@ -2270,81 +2175,66 @@ impl Tty {
         }
     }
 
-    // niri-rtx: like import_dmabuf(), but a buffer that only another GPU can import (e.g. NVIDIA
-    // block-linear) is accepted and tagged with that GPU, instead of being rejected. Imports go
-    // straight to each GPU's GlesRenderer, so no cross-GPU copy is attempted here.
-    fn import_dmabuf_hybrid(&mut self, dmabuf: &Dmabuf) -> bool {
-        let fmt = dmabuf.format();
-        let mut nodes = vec![self.primary_render_node];
-        nodes.extend(
-            self.devices
-                .values()
-                .filter_map(|d| d.render_node)
-                .filter(|n| *n != self.primary_render_node),
-        );
+    /// Like import_dmabuf(), but also accepts buffers that only a secondary GPU can import, such
+    /// as a game's buffers in a discrete GPU's own tiling format, and records that GPU with
+    /// `Dmabuf::set_node()`. This is what marks a window as rendering on that GPU.
+    ///
+    /// The GPU the client named (linux-dmabuf v6 `set_sampling_device`) is tried first, then the
+    /// primary GPU, then the others. Imports go to each GPU's own GlesRenderer: the multi-GPU
+    /// renderer would set up a copy to the primary GPU instead.
+    fn import_dmabuf_on_any_gpu(&mut self, dmabuf: &Dmabuf) -> bool {
+        let mut nodes = Vec::from_iter(dmabuf.node());
+        let secondary = self.devices.values().filter_map(|d| d.render_node);
+        for node in std::iter::once(self.primary_render_node).chain(secondary) {
+            if !nodes.contains(&node) {
+                nodes.push(node);
+            }
+        }
 
         for node in nodes {
             let mut renderer = match self.gpu_manager.single_renderer(&node) {
                 Ok(renderer) => renderer,
                 Err(err) => {
-                    debug!("hybrid: no renderer for {node}: {err:?}");
+                    debug!("error creating renderer for {node}: {err:?}");
                     continue;
                 }
             };
             match renderer.as_gles_renderer().import_dmabuf(dmabuf, None) {
                 Ok(_texture) => {
-                    let old = dmabuf.node();
-                    if old.is_none() || node != self.primary_render_node {
-                        dmabuf.set_node(Some(node));
-                    }
-                    debug!(
-                        "hybrid: imported {:?} {:?} {}x{} planes={} on {node} \
-                         (client tag {old:?}, now {:?})",
-                        fmt.code,
-                        fmt.modifier,
-                        dmabuf.width(),
-                        dmabuf.height(),
-                        dmabuf.num_planes(),
-                        dmabuf.node(),
-                    );
+                    dmabuf.set_node(Some(node));
                     return true;
                 }
-                Err(err) => {
-                    debug!(
-                        "hybrid: {:?} {:?} doesn't import on {node}: {err:?}",
-                        fmt.code, fmt.modifier
-                    );
-                }
+                Err(err) => trace!("error importing dmabuf on {node}: {err:?}"),
             }
         }
 
-        warn!(
-            "hybrid: rejecting dmabuf {:?} {:?}: no GPU can import it",
-            fmt.code, fmt.modifier
-        );
+        debug!("error importing dmabuf: no GPU can import it");
         false
     }
 
-    // niri-rtx: give the plain primary GlesRenderer a texture for every non-primary-GPU buffer
-    // of the surfaces recorded in early_import(), by importing them through the multi-GPU
-    // renderer (which copies them to the primary GPU) and storing the resulting primary-GPU
-    // texture in the surface state, as if the GlesRenderer had imported the buffer itself.
-    // Only runs when someone renders with the primary GlesRenderer, and only copies each buffer
-    // once (the texture is dropped on the next commit).
-    fn hybrid_copy_surfaces_to_primary(&mut self) {
-        self.hybrid_surfaces.retain(|w| w.upgrade().is_ok());
-        if self.hybrid_surfaces.is_empty() {
+    /// Gives the primary GlesRenderer a texture for each buffer that only a secondary GPU can
+    /// import, so that code rendering with it (screenshots, screencasts, snapshots) sees those
+    /// windows too.
+    ///
+    /// Importing such a surface through the multi-GPU renderer copies its buffer to the primary
+    /// GPU. The resulting texture is then stored in the surface state as if the GlesRenderer had
+    /// imported the buffer itself. Each buffer is copied at most once, and only when needed: the
+    /// texture is dropped on the next commit.
+    fn import_secondary_gpu_surfaces_on_primary(&mut self) {
+        self.secondary_gpu_surfaces.retain(|w| w.upgrade().is_ok());
+        if self.secondary_gpu_surfaces.is_empty() {
             return;
         }
+
         let primary = self.primary_render_node;
         let Ok(mut renderer) = self.gpu_manager.single_renderer(&primary) else {
             return;
         };
-        let gles_id = smithay::backend::renderer::Renderer::context_id(renderer.as_gles_renderer());
-        let multi_id = smithay::backend::renderer::Renderer::context_id(&renderer);
+        let multi_id = renderer.context_id();
+        let gles_id = renderer.as_gles_renderer().context_id();
 
-        for weak in &self.hybrid_surfaces {
-            let Ok(surface) = weak.upgrade() else {
+        for surface in &self.secondary_gpu_surfaces {
+            let Ok(surface) = surface.upgrade() else {
                 continue;
             };
             with_surface_tree_downward(
@@ -2359,28 +2249,23 @@ impl Tty {
                         let data = data.lock().unwrap();
                         let Some(buffer) = data.buffer() else { return };
                         let node = get_dmabuf(buffer).ok().and_then(|d| d.node());
-                        if !node.is_some_and(|n| n != primary) {
-                            return;
-                        }
-                        if data.texture(gles_id.clone()).is_some() {
+                        let on_secondary = node.is_some_and(|node| node != primary);
+                        if !on_secondary || data.texture(gles_id.clone()).is_some() {
                             return;
                         }
                     }
-                    if let Err(err) =
-                        smithay::backend::renderer::utils::import_surface(&mut renderer, states)
-                    {
-                        debug!("hybrid: error copying surface to primary GPU: {err:?}");
+
+                    if let Err(err) = import_surface(&mut renderer, states) {
+                        debug!("error copying surface to the primary GPU: {err:?}");
                         return;
                     }
+
                     let mut data = data.lock().unwrap();
-                    let texture = data.texture(multi_id.clone()).and_then(
-                        |t: &smithay::backend::renderer::multigpu::MultiTexture| {
-                            t.get::<GbmGlesBackend<GlesRenderer, DeviceFd>>(&gles_id)
-                        },
-                    );
-                    match texture {
-                        Some(texture) => data.insert_texture(gles_id.clone(), texture),
-                        None => debug!("hybrid: copy produced no primary-GPU texture"),
+                    let texture = data
+                        .texture::<MultiTexture>(multi_id.clone())
+                        .and_then(|t| t.get::<GbmGlesBackend<GlesRenderer, DeviceFd>>(&gles_id));
+                    if let Some(texture) = texture {
+                        data.insert_texture(gles_id.clone(), texture);
                     }
                 },
                 |_, _, _| true,
@@ -2389,18 +2274,15 @@ impl Tty {
     }
 
     pub fn early_import(&mut self, surface: &WlSurface) {
-        // niri-rtx: early import would start a copy of non-primary-GPU buffers to the primary GPU
-        // on every commit, even while we render them on their own GPU. Skip it for those.
-        if self.config.borrow().debug.hybrid_gpu_direct_scanout
-            && hybrid_surface_tree_nodes(surface)
-                .into_iter()
-                .any(|n| n.is_some_and(|n| n != self.primary_render_node))
+        // Early import copies a secondary GPU's buffers to the primary GPU on every commit, even
+        // while their output is composited on that secondary GPU. Skip it for those buffers, and
+        // copy them only when the primary renderer needs them (see with_primary_renderer()).
+        let primary = self.primary_render_node;
+        if self.render_on_output_gpu
+            && surface_tree_has_dmabuf_from(surface, |node| node != primary)
         {
-            if !self.hybrid_surfaces.iter().any(|w| w == surface) {
-                self.hybrid_surfaces
-                    .push(smithay::reexports::wayland_server::Resource::downgrade(
-                        surface,
-                    ));
+            if !self.secondary_gpu_surfaces.iter().any(|w| w == surface) {
+                self.secondary_gpu_surfaces.push(surface.downgrade());
             }
             return;
         }
@@ -3287,109 +3169,101 @@ fn ignored_nodes_from_config(config: &Config) -> HashSet<DrmNode> {
     disabled_nodes
 }
 
-// niri-rtx: the output device's own render formats, when hybrid-GPU direct scanout is enabled
-// and the output lives on a GPU other than the primary renderer.
-fn hybrid_device_formats(
+/// Sets up niri's shaders and resources on a renderer.
+fn init_renderer(renderer: &mut GlesRenderer, config: &Config) {
+    resources::init(renderer);
+    shaders::init(renderer);
+
+    let animations = &config.animations;
+    if let Some(src) = animations.window_resize.custom_shader.as_deref() {
+        shaders::set_custom_resize_program(renderer, Some(src));
+    }
+    if let Some(src) = animations.window_close.custom_shader.as_deref() {
+        shaders::set_custom_close_program(renderer, Some(src));
+    }
+    if let Some(src) = animations.window_open.custom_shader.as_deref() {
+        shaders::set_custom_open_program(renderer, Some(src));
+    }
+}
+
+/// The render formats of a secondary GPU driving an output, when that output may be composited
+/// on it.
+fn output_gpu_formats(
     gpu_manager: &mut GpuManager<GbmGlesBackend<GlesRenderer, DeviceFd>>,
-    config: &Config,
+    render_on_output_gpu: bool,
     primary_render_node: DrmNode,
     surface_render_node: Option<DrmNode>,
-) -> Option<FormatSet> {
-    if !config.debug.hybrid_gpu_direct_scanout {
-        return None;
-    }
-    let node = surface_render_node?;
-    if node == primary_render_node {
-        return None;
-    }
+) -> Option<(DrmNode, FormatSet)> {
+    let node = surface_render_node.filter(|n| render_on_output_gpu && *n != primary_render_node)?;
     match gpu_manager.single_renderer(&node) {
-        Ok(renderer) => Some(renderer.dmabuf_formats()),
+        Ok(renderer) => Some((node, renderer.dmabuf_formats())),
         Err(err) => {
-            warn!("hybrid: error creating renderer for {node}: {err:?}");
+            warn!("error creating renderer for {node}: {err:?}");
             None
         }
     }
 }
 
-// niri-rtx: dmabuf feedback for surfaces on an output driven by a non-primary GPU (e.g. an RTX
-// in an Intel-composited laptop). Same as upstream, plus a preference tranche targeting that GPU
-// with its *native* (non-Linear) formats, ahead of the primary GPU's main tranche:
-//
-// - Clients rendering on the primary GPU can't allocate the other GPU's vendor modifiers, so they
-//   skip it and behave as before.
-// - Clients rendering on the output's GPU (games picking the dGPU) use it, instead of having
-//   their driver copy every frame into a Linear buffer the primary GPU can read. Their buffers then
-//   only import on that GPU, which tags them (import_dmabuf_hybrid), and the output gets
-//   composited on that GPU while they're visible (Niri::hybrid_render_on_output_gpu).
-//
-// The scanout feedback additionally puts the native formats the primary plane supports first,
-// targeted at the scanout device, so a fullscreen client on that GPU can be scanned out directly.
-fn hybrid_surface_dmabuf_feedback(
+/// Dmabuf feedback for an output that may be composited on its own secondary GPU.
+///
+/// Same main tranche as usual (the primary GPU and its formats), preceded by tranches with the
+/// secondary GPU's own formats, without Linear:
+///
+/// - Clients rendering on the primary GPU can't allocate those formats, so they skip these tranches
+///   and behave as before.
+/// - Clients rendering on the secondary GPU use them, instead of having their driver copy each
+///   frame into a Linear buffer the primary GPU can read. Their buffers then import only on the
+///   secondary GPU, which makes the output composite there while they're visible.
+///
+/// The first tranche lists those formats the primary plane can scan out, so that a fullscreen
+/// client on that GPU can be scanned out directly.
+fn output_gpu_dmabuf_feedback(
     compositor: &GbmDrmCompositor,
     primary_formats: FormatSet,
     primary_render_node: DrmNode,
     surface_render_node: DrmNode,
     surface_scanout_node: DrmNode,
-    device_formats: FormatSet,
+    output_gpu_formats: FormatSet,
 ) -> Result<SurfaceDmabufFeedback, io::Error> {
     let native = |f: &Format| f.modifier != Modifier::Linear && f.modifier != Modifier::Invalid;
 
-    let device_native = device_formats
+    let render_formats = output_gpu_formats
         .iter()
         .copied()
         .filter(native)
         .collect::<Vec<_>>();
-    let plane_formats = compositor.surface().plane_info().formats.clone();
-    let scanout_native = plane_formats
-        .intersection(&device_formats)
+    let scanout_formats = compositor
+        .surface()
+        .plane_info()
+        .formats
+        .intersection(&output_gpu_formats)
         .copied()
         .filter(native)
         .collect::<Vec<_>>();
-    debug!(
-        "hybrid: {surface_scanout_node}: {} native formats, {} native scanout formats",
-        device_native.len(),
-        scanout_native.len(),
-    );
 
-    // One feedback for both cases. With different render and scanout feedbacks, a client whose
-    // element alternates between "scanout failed" and "composited" (e.g. a windowed game while
-    // overlay planes are tried) gets told to switch modifiers every frame; NVIDIA's WSI then
-    // recreates its swapchain each time, which measured at ~40 new buffers per second.
-    let scanout = DmabufFeedbackBuilder::new(primary_render_node.dev_id(), primary_formats)
+    // Unlike surface_dmabuf_feedback(), send the same feedback whether the client is scanned out
+    // or not. A client that alternates between the two (e.g. a windowed game while overlay
+    // planes are tried) would otherwise be told to switch formats every few frames, and NVIDIA's
+    // Vulkan driver recreates its swapchain each time.
+    let feedback = DmabufFeedbackBuilder::new(primary_render_node.dev_id(), primary_formats)
         .add_preference_tranche(
             surface_scanout_node.dev_id(),
             TrancheFlags::Scanout,
-            scanout_native,
+            scanout_formats,
             4..=6,
         )
         .add_preference_tranche(
             surface_render_node.dev_id(),
             TrancheFlags::empty(),
-            device_native,
+            render_formats,
             4..=6,
         )
         .build()?;
-    let render = scanout.clone();
-    Ok(SurfaceDmabufFeedback { render, scanout })
-}
 
-// niri-rtx: the GPU node of every dmabuf in a surface tree (None for non-dmabuf buffers).
-pub fn hybrid_surface_tree_nodes(surface: &WlSurface) -> Vec<Option<DrmNode>> {
-    let mut nodes = Vec::new();
-    with_surface_tree_downward(
-        surface,
-        (),
-        |_, _, _| TraversalAction::DoChildren(()),
-        |_, states, _| {
-            if let Some(data) = states.data_map.get::<RendererSurfaceStateUserData>() {
-                if let Some(buffer) = data.lock().unwrap().buffer() {
-                    nodes.push(get_dmabuf(buffer).ok().and_then(|d| d.node()));
-                }
-            }
-        },
-        |_, _, _| true,
-    );
-    nodes
+    Ok(SurfaceDmabufFeedback {
+        render: feedback.clone(),
+        scanout: feedback,
+    })
 }
 
 fn surface_dmabuf_feedback(
@@ -3398,7 +3272,19 @@ fn surface_dmabuf_feedback(
     primary_render_node: DrmNode,
     surface_render_node: Option<DrmNode>,
     surface_scanout_node: DrmNode,
+    output_gpu_formats: Option<(DrmNode, FormatSet)>,
 ) -> Result<SurfaceDmabufFeedback, io::Error> {
+    if let Some((output_gpu, formats)) = output_gpu_formats {
+        return output_gpu_dmabuf_feedback(
+            compositor,
+            primary_formats,
+            primary_render_node,
+            output_gpu,
+            surface_scanout_node,
+            formats,
+        );
+    }
+
     let surface = compositor.surface();
     let planes = surface.planes();
 

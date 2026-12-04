@@ -36,7 +36,7 @@ tracy-client = { version = "0.18.5", default-features = false }
 
 [workspace.dependencies.smithay]
 # version = "0.4.1"
-# niri-rtx: local smithay (branch niri-rtx at 54cf9c10 + DeferCrossGpuCopy patch).
+# Fork: local Smithay at 54cf9c10 + contrib/smithay-patches (see the README there).
 # git = "https://github.com/Smithay/smithay.git"
 # rev = "54cf9c10fe214066f2e69f43784aafde0d921682"
 path = "../smithay"

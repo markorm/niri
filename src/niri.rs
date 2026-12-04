@@ -195,7 +195,7 @@ use crate::utils::xwayland::satellite::Satellite;
 use crate::utils::{
     center, center_f64, get_monotonic_time, ipc_transform_to_smithay, is_mapped, logical_output,
     make_screenshot_path, output_matches_name, output_size, panel_orientation,
-    send_scale_transform, winit_scale, write_png_rgba8, xwayland,
+    send_scale_transform, surface_tree_has_dmabuf_from, winit_scale, write_png_rgba8, xwayland,
 };
 use crate::window::mapped::{MappedId, WindowCastRenderElements};
 use crate::window::{InitialConfigureState, Mapped, ResolvedWindowRules, Unmapped, WindowRef};
@@ -466,8 +466,6 @@ pub struct Niri {
     pub pick_color: Option<async_channel::Sender<Option<niri_ipc::PickedColor>>>,
 
     pub debug_draw_opaque_regions: bool,
-    /// niri-rtx: set by the TTY backend while rendering an output on a non-primary GPU.
-    pub hybrid_secondary_gpu: Cell<bool>,
     pub debug_draw_damage: bool,
 
     #[cfg(feature = "dbus")]
@@ -563,6 +561,9 @@ pub struct OutputState {
     screen_transition: Option<ScreenTransition>,
     /// Damage tracker used for the debug damage visualization.
     pub debug_damage_tracker: OutputDamageTracker,
+    /// Whether the TTY backend composites this output on a secondary GPU (the one driving it),
+    /// rather than on the primary GPU. See `debug.render-on-output-drm-device`.
+    pub composited_on_secondary_gpu: bool,
 }
 
 #[derive(Debug, Default)]
@@ -1874,7 +1875,7 @@ impl State {
             != old_config.animations.window_resize.custom_shader
         {
             let src = config.animations.window_resize.custom_shader.as_deref();
-            self.backend.with_primary_renderer(|renderer| {
+            self.backend.with_each_renderer(|renderer| {
                 shaders::set_custom_resize_program(renderer, src);
             });
             shaders_changed = true;
@@ -1884,7 +1885,7 @@ impl State {
             != old_config.animations.window_close.custom_shader
         {
             let src = config.animations.window_close.custom_shader.as_deref();
-            self.backend.with_primary_renderer(|renderer| {
+            self.backend.with_each_renderer(|renderer| {
                 shaders::set_custom_close_program(renderer, src);
             });
             shaders_changed = true;
@@ -1894,7 +1895,7 @@ impl State {
             != old_config.animations.window_open.custom_shader
         {
             let src = config.animations.window_open.custom_shader.as_deref();
-            self.backend.with_primary_renderer(|renderer| {
+            self.backend.with_each_renderer(|renderer| {
                 shaders::set_custom_open_program(renderer, src);
             });
             shaders_changed = true;
@@ -3047,7 +3048,6 @@ impl Niri {
             pick_color: None,
 
             debug_draw_opaque_regions: false,
-            hybrid_secondary_gpu: Cell::new(false),
             debug_draw_damage: false,
 
             #[cfg(feature = "dbus")]
@@ -3325,6 +3325,7 @@ impl Niri {
             lock_color_buffer: SolidColorBuffer::new(size, CLEAR_COLOR_LOCKED),
             screen_transition: None,
             debug_damage_tracker: OutputDamageTracker::from_output(&output),
+            composited_on_secondary_gpu: false,
         };
         let rv = self.output_state.insert(output.clone(), state);
         assert!(rv.is_none(), "output was already tracked");
@@ -4743,18 +4744,14 @@ impl Niri {
         elements
     }
 
-    /// niri-rtx: hybrid-GPU compositing.
+    /// Whether `output` can be composited on the secondary GPU `node` that drives it, rather than
+    /// on the primary GPU. Returns why not otherwise, for logging.
     ///
-    /// Whether `output`, driven by the GPU `device_node` (not the primary one), should be
-    /// composited on that GPU: true when a window visible on it has buffers from that GPU, i.e.
-    /// its client renders there. Otherwise returns why not, for logging.
-    ///
-    /// UI that niri only draws on the primary GPU forces primary compositing while shown.
-    pub fn hybrid_render_on_output_gpu(
-        &self,
-        output: &Output,
-        device_node: DrmNode,
-    ) -> Result<(), &'static str> {
+    /// This is worth it while a window visible on the output renders on that GPU: its buffers
+    /// can then be used as they are. Some UI holds textures that only exist on the primary GPU
+    /// (screenshot, transition and window switcher snapshots, text drawn with the primary
+    /// renderer), so the output goes back to the primary GPU while it's shown.
+    pub fn can_composite_on_gpu(&self, output: &Output, node: DrmNode) -> Result<(), &'static str> {
         if self.screenshot_ui.is_open() {
             return Err("screenshot UI open");
         }
@@ -4770,35 +4767,31 @@ impl Niri {
         if self.config_error_notification.are_animations_ongoing() {
             return Err("config error notification shown");
         }
-        let state = self.output_state.get(output).ok_or("no output state")?;
+        let state = self.output_state.get(output).ok_or("unknown output")?;
         if state.screen_transition.is_some() {
             return Err("screen transition");
         }
 
         for mapped in self.layout.windows_for_output(output) {
             let mut visible = false;
-            let mut on_device = false;
             mapped.window.with_surfaces(|surface, states| {
-                if surface_primary_scanout_output(surface, states).as_ref() == Some(output) {
-                    visible = true;
-                }
+                visible |= surface_primary_scanout_output(surface, states).as_ref() == Some(output);
             });
-            if !visible {
-                continue;
-            }
-            for node in
-                crate::backend::tty::hybrid_surface_tree_nodes(mapped.toplevel().wl_surface())
-            {
-                if node == Some(device_node) {
-                    on_device = true;
-                }
-            }
-            if on_device {
+            let toplevel = mapped.toplevel().wl_surface();
+            if visible && surface_tree_has_dmabuf_from(toplevel, |n| n == node) {
                 return Ok(());
             }
         }
 
-        Err("no visible window rendering on this output's GPU")
+        Err("no visible window renders on its GPU")
+    }
+
+    /// Records which GPU the TTY backend composites `output` on, see
+    /// [`OutputState::composited_on_secondary_gpu`].
+    pub fn set_composited_on_secondary_gpu(&mut self, output: &Output, value: bool) {
+        if let Some(state) = self.output_state.get_mut(output) {
+            state.composited_on_secondary_gpu = value;
+        }
     }
 
     pub fn render<R: NiriRenderer>(
@@ -4819,11 +4812,21 @@ impl Niri {
             }
         }
 
+        let state = self.output_state.get(output).unwrap();
+
+        // Xray elements are made with the plain GlesRenderer, which on a secondary GPU can't
+        // import the background layers' buffers. Render without xray there (xray effects are
+        // then skipped), rather than failing imports every frame.
+        let on_secondary_gpu =
+            ctx.target == RenderTarget::Output && state.composited_on_secondary_gpu;
+        if on_secondary_gpu {
+            return self.render_inner(ctx, output, include_pointer, push);
+        }
+
         self.fill_xray_elements(ctx.as_gles(), output);
 
         // Reborrow to shorten lifetime to be able to put in xray.
         let mut ctx = ctx.r();
-        let state = self.output_state.get(output).unwrap();
         ctx.xray = Some(&state.xray);
 
         self.render_inner(ctx, output, include_pointer, push);
@@ -5136,21 +5139,6 @@ impl Niri {
 
         let state = self.output_state.get(output).unwrap();
         let xray = &state.xray;
-
-        // niri-rtx: xray elements are imported through the plain GlesRenderer, which on a
-        // non-primary GPU can't read the (primary-GPU) background layer buffers. Leave xray empty
-        // there rather than failing an import for every surface on every frame.
-        if self.hybrid_secondary_gpu.get() {
-            xray.background[ctx.target as usize]
-                .borrow_mut()
-                .elements()
-                .clear();
-            xray.backdrop[ctx.target as usize]
-                .borrow_mut()
-                .elements()
-                .clear();
-            return;
-        }
 
         let layer_map = layer_map_for_output(output);
 

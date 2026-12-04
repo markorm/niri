@@ -84,6 +84,20 @@ impl Backend {
         }
     }
 
+    /// Runs `f` with every renderer that niri renders outputs with: the primary renderer, and
+    /// with `debug.render-on-output-drm-device` also those of the secondary GPUs.
+    pub fn with_each_renderer(&mut self, mut f: impl FnMut(&mut GlesRenderer)) {
+        match self {
+            Backend::Tty(tty) => tty.with_each_renderer(f),
+            Backend::Winit(winit) => {
+                winit.with_primary_renderer(|renderer| f(renderer));
+            }
+            Backend::Headless(headless) => {
+                headless.with_primary_renderer(|renderer| f(renderer));
+            }
+        }
+    }
+
     /// DRM render node of the primary renderer, if it has one.
     ///
     /// This is the node clients should allocate dma-bufs on for the primary renderer to import

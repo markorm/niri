@@ -2885,7 +2885,7 @@ mod tests {
                 skip_cursor_only_updates_during_vrr: false,
                 disable_10bit_output: false,
                 nested_show_host_cursor: false,
-                hybrid_gpu_direct_scanout: false,
+                render_on_output_drm_device: false,
             },
             workspaces: [
                 Workspace {
