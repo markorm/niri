@@ -165,7 +165,10 @@ When no such window is visible, niri composites on the primary GPU as usual, so 
 niri detects windows that render on the monitor's GPU from their buffers, so no window rules are needed.
 Clients are offered that GPU's own buffer formats for this; a client that ignores them keeps working as before, but gets no benefit.
 
-Known limitations: xray background effects are not drawn while a monitor is composited on its own GPU, and some niri UI (the screenshot UI, the window switcher, the hotkey overlay) switches the monitor back to the primary GPU while open.
+Known limitations:
+- Xray background effects are not drawn while a monitor is composited on its own GPU.
+- During window animations, and while some niri UI is open (the screenshot UI, the window switcher, the hotkey overlay), the monitor is composited on the primary GPU.
+- Animations and background effects drawn on the primary GPU can't show a window that renders on the other GPU, so such a window may be missing from its own open animation.
 
 Changing this option requires restarting niri.
 

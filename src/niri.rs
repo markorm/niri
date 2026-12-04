@@ -561,9 +561,9 @@ pub struct OutputState {
     screen_transition: Option<ScreenTransition>,
     /// Damage tracker used for the debug damage visualization.
     pub debug_damage_tracker: OutputDamageTracker,
-    /// Whether the TTY backend composites this output on a secondary GPU (the one driving it),
-    /// rather than on the primary GPU. See `debug.render-on-output-drm-device`.
-    pub composited_on_secondary_gpu: bool,
+    /// Whether the TTY backend composites this output on the secondary GPU driving it, rather
+    /// than on the primary GPU. See `debug.render-on-output-drm-device`.
+    pub composited_on_output_gpu: bool,
 }
 
 #[derive(Debug, Default)]
@@ -3325,7 +3325,7 @@ impl Niri {
             lock_color_buffer: SolidColorBuffer::new(size, CLEAR_COLOR_LOCKED),
             screen_transition: None,
             debug_damage_tracker: OutputDamageTracker::from_output(&output),
-            composited_on_secondary_gpu: false,
+            composited_on_output_gpu: false,
         };
         let rv = self.output_state.insert(output.clone(), state);
         assert!(rv.is_none(), "output was already tracked");
@@ -4750,7 +4750,8 @@ impl Niri {
     /// This is worth it while a window visible on the output renders on that GPU: its buffers
     /// can then be used as they are. Some UI holds textures that only exist on the primary GPU
     /// (screenshot, transition and window switcher snapshots, text drawn with the primary
-    /// renderer), so the output goes back to the primary GPU while it's shown.
+    /// renderer), so the output goes back to the primary GPU while it's shown, and during window
+    /// animations.
     pub fn can_composite_on_gpu(&self, output: &Output, node: DrmNode) -> Result<(), &'static str> {
         if self.screenshot_ui.is_open() {
             return Err("screenshot UI open");
@@ -4771,6 +4772,11 @@ impl Niri {
         if state.screen_transition.is_some() {
             return Err("screen transition");
         }
+        // Closing windows and resize animations draw snapshots made on the primary GPU, and open
+        // animations render windows with a renderer that can't import other GPUs' buffers.
+        if self.layout.are_animations_ongoing(Some(output)) {
+            return Err("window animations");
+        }
 
         for mapped in self.layout.windows_for_output(output) {
             let mut visible = false;
@@ -4787,10 +4793,10 @@ impl Niri {
     }
 
     /// Records which GPU the TTY backend composites `output` on, see
-    /// [`OutputState::composited_on_secondary_gpu`].
-    pub fn set_composited_on_secondary_gpu(&mut self, output: &Output, value: bool) {
+    /// [`OutputState::composited_on_output_gpu`].
+    pub fn set_composited_on_output_gpu(&mut self, output: &Output, value: bool) {
         if let Some(state) = self.output_state.get_mut(output) {
-            state.composited_on_secondary_gpu = value;
+            state.composited_on_output_gpu = value;
         }
     }
 
@@ -4803,6 +4809,7 @@ impl Niri {
     ) {
         let _span = tracy_client::span!("Niri::render");
 
+        let for_output = ctx.target == RenderTarget::Output;
         if ctx.target == RenderTarget::Output {
             if let Some(preview) = self.config.borrow().debug.preview_render {
                 ctx.target = match preview {
@@ -4817,9 +4824,7 @@ impl Niri {
         // Xray elements are made with the plain GlesRenderer, which on a secondary GPU can't
         // import the background layers' buffers. Render without xray there (xray effects are
         // then skipped), rather than failing imports every frame.
-        let on_secondary_gpu =
-            ctx.target == RenderTarget::Output && state.composited_on_secondary_gpu;
-        if on_secondary_gpu {
+        if for_output && state.composited_on_output_gpu {
             return self.render_inner(ctx, output, include_pointer, push);
         }
 
@@ -5139,7 +5144,6 @@ impl Niri {
 
         let state = self.output_state.get(output).unwrap();
         let xray = &state.xray;
-
         let layer_map = layer_map_for_output(output);
 
         // FIXME: it would be cool to call this code on-demand. It's even relatively simple to do:

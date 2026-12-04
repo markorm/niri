@@ -101,6 +101,9 @@ pub struct Tty {
     // Whether outputs driven by a secondary GPU may be composited on that GPU, see
     // `debug.render-on-output-drm-device`. Read once at startup, like the primary render node.
     render_on_output_gpu: bool,
+    // Secondary GPUs whose renderer niri has set up (shaders and resources) for compositing
+    // outputs on them. Done on first use, see init_output_gpu_renderer().
+    output_gpu_renderers: HashSet<DrmNode>,
     // Surfaces that had buffers only a secondary GPU can import. The plain primary GlesRenderer
     // (screenshots, screencasts, snapshots) can't render those, so with_primary_renderer() first
     // copies them to the primary GPU.
@@ -544,6 +547,7 @@ impl Tty {
             primary_render_node,
             ignored_nodes: HashSet::new(),
             render_on_output_gpu,
+            output_gpu_renderers: HashSet::new(),
             secondary_gpu_surfaces: Vec::new(),
             devices: HashMap::new(),
             dmabuf_global: None,
@@ -861,18 +865,6 @@ impl Tty {
                 None
             }
         };
-
-        // Compositing an output on its own GPU needs niri's shaders on that GPU too.
-        if let Some(node) = render_node.filter(|n| *n != self.primary_render_node) {
-            if self.render_on_output_gpu {
-                match self.gpu_manager.single_renderer(&node) {
-                    Ok(mut renderer) => {
-                        init_renderer(renderer.as_gles_renderer(), &self.config.borrow());
-                    }
-                    Err(err) => warn!("error creating renderer for {node}: {err:?}"),
-                }
-            }
-        }
 
         if render_node == Some(self.primary_render_node) && self.dmabuf_global.is_none() {
             let render_node = self.primary_render_node;
@@ -1218,6 +1210,10 @@ impl Tty {
                 .values()
                 .any(|device| device.render_node == Some(render_node));
 
+            if was_last {
+                self.output_gpu_renderers.remove(&render_node);
+            }
+
             if was_last && render_node == self.primary_render_node {
                 debug!("destroying the primary renderer");
 
@@ -1507,7 +1503,7 @@ impl Tty {
             GbmFramebufferExporter::new(device.gbm.clone(), device.render_node.into()),
             color_formats.clone(),
             // This is only used to pick a good internal format, so it can use the surface's render
-            // formats, even though we only ever render on the primary GPU.
+            // formats, even when rendering on the primary GPU.
             render_formats.clone(),
             device.drm.cursor_size(),
             Some(device.gbm.clone()),
@@ -1895,13 +1891,11 @@ impl Tty {
         Some(f(renderer.as_gles_renderer()))
     }
 
+    /// Runs `f` with the primary renderer and with each secondary GPU renderer that outputs were
+    /// composited with.
     pub fn with_each_renderer(&mut self, mut f: impl FnMut(&mut GlesRenderer)) {
         let primary = self.primary_render_node;
-        let secondary = self
-            .devices
-            .values()
-            .filter_map(|d| d.render_node)
-            .filter(|node| self.render_on_output_gpu && *node != primary);
+        let secondary = self.output_gpu_renderers.iter().copied();
         let nodes: Vec<_> = std::iter::once(primary).chain(secondary).collect();
         for node in nodes {
             if let Ok(mut renderer) = self.gpu_manager.single_renderer(&node) {
@@ -1959,7 +1953,15 @@ impl Tty {
         let output_gpu = device
             .render_node
             .filter(|node| self.render_on_output_gpu && *node != self.primary_render_node);
-        let decision = output_gpu.map(|node| niri.can_composite_on_gpu(output, node));
+        let decision = output_gpu.map(|node| {
+            niri.can_composite_on_gpu(output, node)?;
+            init_output_gpu_renderer(
+                &mut self.gpu_manager,
+                &mut self.output_gpu_renderers,
+                &self.config.borrow(),
+                node,
+            )
+        });
         let on_output_gpu = matches!(decision, Some(Ok(())));
         if on_output_gpu != surface.on_output_gpu {
             let connector = &surface.name.connector;
@@ -1970,6 +1972,7 @@ impl Tty {
                 _ => debug!("{connector}: compositing on its own GPU"),
             }
             surface.on_output_gpu = on_output_gpu;
+            niri.set_composited_on_output_gpu(output, on_output_gpu);
             // The swapchain buffers were last drawn by the other GPU, so their ages say nothing
             // about the damage this renderer has seen.
             surface.compositor.reset_buffer_ages();
@@ -1993,7 +1996,6 @@ impl Tty {
         };
 
         // Render the elements.
-        niri.set_composited_on_secondary_gpu(output, on_output_gpu);
         let ctx = RenderCtx {
             renderer: &mut renderer,
             target: RenderTarget::Output,
@@ -2059,7 +2061,6 @@ impl Tty {
                 }
 
                 niri.update_primary_scanout_output(output, &res.states);
-
                 if let Some(dmabuf_feedback) = surface.dmabuf_feedback.as_ref() {
                     niri.send_dmabuf_feedbacks(output, dmabuf_feedback, &res.states);
                 }
@@ -2183,12 +2184,22 @@ impl Tty {
     /// primary GPU, then the others. Imports go to each GPU's own GlesRenderer: the multi-GPU
     /// renderer would set up a copy to the primary GPU instead.
     fn import_dmabuf_on_any_gpu(&mut self, dmabuf: &Dmabuf) -> bool {
-        let mut nodes = Vec::from_iter(dmabuf.node());
-        let secondary = self.devices.values().filter_map(|d| d.render_node);
-        for node in std::iter::once(self.primary_render_node).chain(secondary) {
+        let mut nodes = vec![self.primary_render_node];
+        for node in self.devices.values().filter_map(|d| d.render_node) {
             if !nodes.contains(&node) {
                 nodes.push(node);
             }
+        }
+        // The client names a device from our dmabuf feedback, which can be a primary (card) node,
+        // as in scanout tranches. Devices we don't render with are ignored.
+        let hint = dmabuf.node().map(|node| {
+            node.node_with_type(NodeType::Render)
+                .and_then(Result::ok)
+                .unwrap_or(node)
+        });
+        if let Some(pos) = hint.and_then(|hint| nodes.iter().position(|n| *n == hint)) {
+            let hint = nodes.remove(pos);
+            nodes.insert(0, hint);
         }
 
         for node in nodes {
@@ -2253,6 +2264,12 @@ impl Tty {
                         if !on_secondary || data.texture(gles_id.clone()).is_some() {
                             return;
                         }
+                        // Only surfaces that are shown can end up in a capture or a snapshot.
+                        // This avoids copying a game's every frame for, say, a screencast of
+                        // another output.
+                        if data.view().is_none() {
+                            return;
+                        }
                     }
 
                     if let Err(err) = import_surface(&mut renderer, states) {
@@ -2288,7 +2305,7 @@ impl Tty {
         }
 
         if let Err(err) = self.gpu_manager.early_import(
-            // We always render on the primary GPU.
+            // Early imports target the primary GPU.
             self.primary_render_node,
             surface,
         ) {
@@ -3186,7 +3203,30 @@ fn init_renderer(renderer: &mut GlesRenderer, config: &Config) {
     }
 }
 
-/// The render formats of a secondary GPU driving an output, when that output may be composited
+/// Sets up a secondary GPU's renderer for compositing outputs on it, on first use.
+fn init_output_gpu_renderer(
+    gpu_manager: &mut GpuManager<GbmGlesBackend<GlesRenderer, DeviceFd>>,
+    initialized: &mut HashSet<DrmNode>,
+    config: &Config,
+    node: DrmNode,
+) -> Result<(), &'static str> {
+    if initialized.contains(&node) {
+        return Ok(());
+    }
+    match gpu_manager.single_renderer(&node) {
+        Ok(mut renderer) => {
+            init_renderer(renderer.as_gles_renderer(), config);
+            initialized.insert(node);
+            Ok(())
+        }
+        Err(err) => {
+            warn!("error creating renderer for {node}: {err:?}");
+            Err("no renderer for its GPU")
+        }
+    }
+}
+
+/// The dmabuf formats of a secondary GPU driving an output, when that output may be composited
 /// on it.
 fn output_gpu_formats(
     gpu_manager: &mut GpuManager<GbmGlesBackend<GlesRenderer, DeviceFd>>,
@@ -3206,11 +3246,13 @@ fn output_gpu_formats(
 
 /// Dmabuf feedback for an output that may be composited on its own secondary GPU.
 ///
-/// Same main tranche as usual (the primary GPU and its formats), preceded by tranches with the
-/// secondary GPU's own formats, without Linear:
+/// Same main tranche as usual (the primary GPU and its formats), preceded by tranches with those
+/// of the secondary GPU's formats that the primary GPU can't import (so never Linear):
 ///
 /// - Clients rendering on the primary GPU can't allocate those formats, so they skip these tranches
-///   and behave as before.
+///   and behave as before. Formats both GPUs support are left out: a primary GPU client could pick
+///   them, and some GPU pairs show such buffers glitched when the other GPU reads them (see the AMD
+///   note in surface_dmabuf_feedback()).
 /// - Clients rendering on the secondary GPU use them, instead of having their driver copy each
 ///   frame into a Linear buffer the primary GPU can read. Their buffers then import only on the
 ///   secondary GPU, which makes the output composite there while they're visible.
@@ -3225,7 +3267,11 @@ fn output_gpu_dmabuf_feedback(
     surface_scanout_node: DrmNode,
     output_gpu_formats: FormatSet,
 ) -> Result<SurfaceDmabufFeedback, io::Error> {
-    let native = |f: &Format| f.modifier != Modifier::Linear && f.modifier != Modifier::Invalid;
+    let native = |f: &Format| {
+        f.modifier != Modifier::Linear
+            && f.modifier != Modifier::Invalid
+            && !primary_formats.contains(f)
+    };
 
     let render_formats = output_gpu_formats
         .iter()

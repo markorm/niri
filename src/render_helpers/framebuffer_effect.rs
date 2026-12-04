@@ -9,7 +9,9 @@ use smithay::backend::renderer::gles::{
     ffi, Capability, GlesError, GlesFrame, GlesRenderer, GlesTexture, Uniform,
 };
 use smithay::backend::renderer::utils::CommitCounter;
-use smithay::backend::renderer::{Frame as _, FrameContext, Offscreen, Texture as _};
+use smithay::backend::renderer::{
+    ContextId, Frame as _, FrameContext, Offscreen, Renderer as _, Texture as _,
+};
 use smithay::gpu_span_location;
 use smithay::utils::user_data::UserDataMap;
 use smithay::utils::{Buffer, Logical, Physical, Rectangle, Scale, Transform};
@@ -43,6 +45,11 @@ pub struct FramebufferEffectElement {
 
 #[derive(Debug)]
 struct Inner {
+    /// Renderer that the textures and the blur program belong to.
+    ///
+    /// The element cache outlives a change of renderer, for example when the TTY backend starts
+    /// compositing an output on another GPU.
+    renderer_context_id: ContextId<GlesTexture>,
     framebuffer: Option<GlesTexture>,
     blur: Option<Blur>,
     intermediate: Option<GlesTexture>,
@@ -173,6 +180,9 @@ impl RenderElement<GlesRenderer> for FramebufferEffectElement {
             let inner = cache
                 .get_or_insert::<RefCell<Inner>, _>(|| RefCell::new(Inner::new(guard.as_mut())));
             let mut inner = inner.borrow_mut();
+            if inner.renderer_context_id != guard.as_mut().context_id() {
+                *inner = Inner::new(guard.as_mut());
+            }
             let inner = &mut *inner;
 
             inner.intermediate = None;
@@ -458,6 +468,7 @@ impl<'render> RenderElement<TtyRenderer<'render>> for FramebufferEffectElement {
 impl Inner {
     fn new(renderer: &mut GlesRenderer) -> Self {
         Inner {
+            renderer_context_id: renderer.context_id(),
             framebuffer: None,
             blur: Blur::new(renderer),
             intermediate: None,
