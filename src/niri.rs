@@ -4774,8 +4774,9 @@ impl Niri {
         }
         // Closing windows and resize animations draw snapshots made on the primary GPU, and open
         // animations render windows with a renderer that can't import other GPUs' buffers.
-        if self.layout.are_animations_ongoing(Some(output)) {
-            return Err("window animations");
+        // Other animations (scrolling, moving, workspace switches) render normally.
+        if self.layout.has_offscreen_animations(output) {
+            return Err("window animation");
         }
 
         for mapped in self.layout.windows_for_output(output) {
@@ -5419,6 +5420,13 @@ impl Niri {
         // However, this should probably be restricted to sending frame callbacks to more surfaces,
         // to err on the safe side.
         self.send_frame_callbacks(output, monitors_active);
+
+        // Getting the primary renderer can be expensive: with render-on-output-drm-device it
+        // first copies windows rendered on other GPUs over. Skip it when nothing captures.
+        if !self.has_pending_captures() {
+            return;
+        }
+
         backend.with_primary_renderer(|renderer| {
             #[cfg(feature = "xdp-gnome-screencast")]
             {
@@ -5437,6 +5445,24 @@ impl Niri {
             self.render_windows_for_image_copy_capture(renderer, output, target_presentation_time);
             self.render_for_image_copy_cursor_capture(renderer, output, target_presentation_time);
         });
+    }
+
+    /// Whether a screen capture waits for an output redraw, see the end of `redraw()`.
+    fn has_pending_captures(&self) -> bool {
+        #[cfg(feature = "xdp-gnome-screencast")]
+        if self.casting.casts.iter().any(|cast| cast.is_active()) {
+            return true;
+        }
+
+        self.screencopy_state.has_queued_screencopies()
+            || self
+                .image_copy_sessions
+                .iter()
+                .any(|s| s.pending_frame.is_some())
+            || self
+                .image_copy_cursor_sessions
+                .iter()
+                .any(|s| s.pending_frame.is_some())
     }
 
     fn queue_estimated_vblank_timer(&mut self, output: Output, target_presentation_time: Duration) {

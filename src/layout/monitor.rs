@@ -1091,6 +1091,12 @@ impl<W: LayoutElement> Monitor<W> {
             || self.workspaces.iter().any(|ws| ws.are_animations_ongoing())
     }
 
+    pub fn has_offscreen_animations(&self) -> bool {
+        self.workspaces
+            .iter()
+            .any(|ws| ws.has_offscreen_animations())
+    }
+
     pub fn are_transitions_ongoing(&self) -> bool {
         self.workspace_switch.is_some()
             || self

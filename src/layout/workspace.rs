@@ -374,6 +374,10 @@ impl<W: LayoutElement> Workspace<W> {
         self.scrolling.are_animations_ongoing() || self.floating.are_animations_ongoing()
     }
 
+    pub fn has_offscreen_animations(&self) -> bool {
+        self.scrolling.has_offscreen_animations() || self.floating.has_offscreen_animations()
+    }
+
     pub fn are_transitions_ongoing(&self) -> bool {
         self.scrolling.are_transitions_ongoing() || self.floating.are_transitions_ongoing()
     }

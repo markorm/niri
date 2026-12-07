@@ -2909,6 +2909,20 @@ impl<W: LayoutElement> Layout<W> {
         false
     }
 
+    /// Whether a window animation on `output` draws offscreen or from a snapshot, which uses
+    /// textures and renderers of the primary GPU.
+    pub fn has_offscreen_animations(&self, output: &Output) -> bool {
+        if let Some(InteractiveMoveState::Moving(move_)) = &self.interactive_move {
+            if move_.output == *output && move_.tile.has_offscreen_animation() {
+                return true;
+            }
+        }
+
+        self.monitors()
+            .filter(|mon| mon.output == *output)
+            .any(|mon| mon.has_offscreen_animations())
+    }
+
     pub fn update_render_elements(&mut self, output: Option<&Output>) {
         let _span = tracy_client::span!("Layout::update_render_elements");
 

@@ -260,6 +260,11 @@ impl ScreencopyManagerState {
         self.queues.values()
     }
 
+    /// Whether a screencopy with damage waits for an output redraw.
+    pub fn has_queued_screencopies(&self) -> bool {
+        self.queues.values().any(|q| !q.screencopies.is_empty())
+    }
+
     pub fn with_queues_mut(&mut self, mut f: impl FnMut(&mut ScreencopyQueue)) {
         for queue in self.queues.values_mut() {
             f(queue);

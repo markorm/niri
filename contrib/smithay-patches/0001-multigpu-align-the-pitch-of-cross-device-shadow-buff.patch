@@ -1,4 +1,4 @@
-From 882ed997373a41d68c28d0d2342206b025fd5bf9 Mon Sep 17 00:00:00 2001
+From 19423f8cf181f8c2058e7cacc806e00c3d50d970 Mon Sep 17 00:00:00 2001
 From: Mark Ormandy <mark@orm.nz>
 Date: Fri, 4 Dec 2026 22:57:06 +0000
 Subject: [PATCH 1/2] multigpu: align the pitch of cross-device shadow buffers
@@ -18,8 +18,8 @@ Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
 Claude-Session: https://claude.ai/code/session_01QZ8dggK2JRPMDFpAH5PrsY
 ---
  CHANGELOG.md                         |  4 ++
- src/backend/renderer/multigpu/mod.rs | 97 +++++++++++++++++++++++++---
- 2 files changed, 93 insertions(+), 8 deletions(-)
+ src/backend/renderer/multigpu/mod.rs | 98 +++++++++++++++++++++++++---
+ 2 files changed, 94 insertions(+), 8 deletions(-)
 
 diff --git a/CHANGELOG.md b/CHANGELOG.md
 index b89eb48e..56fcccbf 100644
@@ -37,7 +37,7 @@ index b89eb48e..56fcccbf 100644
  readable: the `DeviceAdded` events for devices already present after `Libinput::udev_assign_seat` and
  `Libinput::resume`, and `DeviceRemoved` after `Libinput::suspend`. Previously these waited for the next
 diff --git a/src/backend/renderer/multigpu/mod.rs b/src/backend/renderer/multigpu/mod.rs
-index 8395437e..ffb55625 100644
+index 8395437e..220f098e 100644
 --- a/src/backend/renderer/multigpu/mod.rs
 +++ b/src/backend/renderer/multigpu/mod.rs
 @@ -2426,6 +2426,36 @@ where
@@ -116,30 +116,31 @@ index 8395437e..ffb55625 100644
          .map_err(Error::Render)?;
  
      let damage_slice = [Rectangle::from_size(shadow_size)];
-@@ -2567,6 +2602,33 @@ where
+@@ -2567,6 +2602,34 @@ where
              1.0,
          )
          .map_err(Error::Render)?;
 +
-+    // The target samples the padded texture, so filtering at the right edge of the copy reads
-+    // into the padding instead of stopping at the edge. Repeat the last column there, so that
-+    // the edge looks the same as for an unpadded texture.
-+    if buffer_size.w > shadow_size.w {
-+        let padding = [Rectangle::new(
-+            (shadow_size.w, 0).into(),
-+            (buffer_size.w - shadow_size.w, shadow_size.h).into(),
-+        )];
++    // The target samples the padded texture, so linear filtering at the right edge of the copy
++    // reads one column into the padding instead of clamping at the edge. Repeat the last column
++    // there, so the edge looks as it would without padding. Only needed when that column changed.
++    let last_column_damaged = damage
++        .iter()
++        .any(|rect| rect.loc.x + rect.size.w >= shadow_size.w);
++    if buffer_size.w > shadow_size.w && last_column_damaged {
 +        let src_size = src_texture.size();
 +        let last_column = Rectangle::new((src_size.w - 1, 0).into(), (1, src_size.h).into());
++        let edge = Rectangle::new((shadow_size.w, 0).into(), (1, shadow_size.h).into());
++        // Cleared first, as rendering blends with what's there.
 +        frame
-+            .clear(Color32F::TRANSPARENT, &padding)
++            .clear(Color32F::TRANSPARENT, &[edge])
 +            .map_err(Error::Render)?;
 +        frame
 +            .render_texture_from_to(
 +                src_texture,
 +                last_column.to_f64(),
-+                padding[0],
-+                &padding,
++                edge,
++                &[edge],
 +                &[],
 +                Transform::Normal,
 +                1.0,
@@ -150,7 +151,7 @@ index 8395437e..ffb55625 100644
      *existing_sync_point = Some(frame.finish().map_err(Error::Render)?);
  
      // shadow buffer contains our copy and is readable by target and the original buffer was never migrated
-@@ -3926,3 +3988,22 @@ where
+@@ -3926,3 +3989,22 @@ where
              .map_err(Error::Render)
      }
  }

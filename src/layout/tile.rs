@@ -453,6 +453,18 @@ impl<W: LayoutElement> Tile<W> {
         self.are_transitions_ongoing() || self.window.rules().baba_is_float == Some(true)
     }
 
+    /// Whether an ongoing animation renders this tile from a snapshot or through an offscreen.
+    ///
+    /// Such rendering uses textures and renderers of the primary GPU.
+    pub fn has_offscreen_animation(&self) -> bool {
+        self.open_animation.is_some()
+            || self.resize_animation.is_some()
+            || self
+                .alpha_animation
+                .as_ref()
+                .is_some_and(|alpha| !alpha.anim.is_done())
+    }
+
     pub fn are_transitions_ongoing(&self) -> bool {
         self.open_animation.is_some()
             || self.resize_animation.is_some()

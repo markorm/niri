@@ -262,6 +262,12 @@ impl<W: LayoutElement> FloatingSpace<W> {
         self.tiles.iter().any(Tile::are_animations_ongoing) || !self.closing_windows.is_empty()
     }
 
+    /// Whether a window animation draws offscreen or from a snapshot, see
+    /// [`Tile::has_offscreen_animation`]. Closing windows always draw from a snapshot.
+    pub fn has_offscreen_animations(&self) -> bool {
+        !self.closing_windows.is_empty() || self.tiles.iter().any(Tile::has_offscreen_animation)
+    }
+
     pub fn are_transitions_ongoing(&self) -> bool {
         self.tiles.iter().any(Tile::are_transitions_ongoing) || !self.closing_windows.is_empty()
     }

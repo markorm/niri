@@ -1,4 +1,4 @@
-From c9a96981bd3185a7e0174fb9569bfc7343bc4d6a Mon Sep 17 00:00:00 2001
+From 7ae78c8dd636ae635f0a365b6715d850ae409922 Mon Sep 17 00:00:00 2001
 From: Mark Ormandy <mark@orm.nz>
 Date: Fri, 4 Dec 2026 22:57:06 +0000
 Subject: [PATCH 2/2] renderer/utils: add RendererSurfaceState::insert_texture
